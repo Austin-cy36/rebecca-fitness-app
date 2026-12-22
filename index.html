@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0d0d12" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Rebecca" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="description" content="Rebecca — Cyberpunk 風格飲食監控 + 訓練日誌" />
+  <title>Rebecca · 營養師 + 健身教練</title>
+
+  <!-- PWA：manifest + 圖示 -->
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+<div class="app" id="app">
+
+  <!-- ================= 對話頁（第一個分頁） ================= -->
+  <section class="page active" id="page-chat">
+
+    <header class="page-header">
+      <div class="chat-head">
+        <img class="chat-avatar" src="icons/icon-192.png" alt="" aria-hidden="true" />
+        <div class="chat-head-text">
+          <h1 class="chat-title">同 Rebecca 傾偈</h1>
+          <p class="chat-sub">唔知食咩、想呻、想鬧，都可以講</p>
+        </div>
+        <button class="ghost-btn chat-clear-btn" id="chat-clear" type="button">清空</button>
+        <button class="settings-btn" id="chat-settings" type="button" aria-label="設定" title="設定">⚙</button>
+      </div>
+
+      <p class="offline-note" id="chat-offline" hidden>
+        <span>離線模式：未填 API Key，我講嘢有限。</span>
+        <button class="ghost-btn" id="chat-go-settings" type="button">去設定</button>
+      </p>
+    </header>
+
+    <main class="page-body chat-log" id="chat-log"></main>
+
+    <div class="chat-chips" id="chat-chips">
+      <button class="chip" type="button" data-say="今晚食咩好？">🍜 今晚食咩好？</button>
+      <button class="chip" type="button" data-say="我仲有幾多熱量同蛋白質可以用？">📊 仲有幾多 quota？</button>
+      <button class="chip" type="button" data-say="我好懶，今日唔想練。">🥱 唔想練…</button>
+      <button class="chip" type="button" data-say="幫我諗個高蛋白宵夜。">🥛 高蛋白宵夜</button>
+    </div>
+
+    <form class="chat-bar" id="chat-form" autocomplete="off">
+      <input class="chat-input" id="chat-input" type="text" placeholder="同 Rebecca 講嘢，例如：今晚食咩好？" />
+      <button class="send-btn" id="chat-send" type="submit">送出</button>
+    </form>
+  </section>
+
+  <!-- ================= 飲食監控頁 ================= -->
+  <section class="page" id="page-nutrition">
+
+    <header class="page-header">
+      <div class="datebar" id="datebar-diet">
+        <button class="datebar-btn" type="button" data-nav="prev" aria-label="前一日">‹</button>
+        <button class="datebar-mid" type="button" data-nav="today" title="撳一下返今日">
+          <span class="datebar-rel">今日</span>
+          <span class="datebar-date"></span>
+        </button>
+        <button class="datebar-btn" type="button" data-nav="next" aria-label="後一日">›</button>
+      </div>
+
+      <div class="rebecca-bar">
+        <div class="avatar" aria-hidden="true">R</div>
+        <p class="bubble" id="rebecca-diet-line">載入中…</p>
+        <button class="settings-btn" id="open-settings" type="button" aria-label="設定" title="設定">⚙</button>
+      </div>
+
+      <div class="stats">
+        <div class="stat">
+          <div class="stat-top">
+            <span class="stat-label">🔥 熱量</span>
+            <span class="stat-value">
+              <span id="kcal-done">0</span><span class="slash">/</span><span class="editable goal" id="kcal-goal">1800</span><span class="unit">kcal</span>
+            </span>
+          </div>
+          <div class="bar"><div class="bar-fill" id="kcal-fill"></div></div>
+        </div>
+
+        <div class="stat">
+          <div class="stat-top">
+            <span class="stat-label">🥩 蛋白質</span>
+            <span class="stat-value">
+              <span id="protein-done">0</span><span class="slash">/</span><span class="editable goal" id="protein-goal">120</span><span class="unit">g</span>
+            </span>
+          </div>
+          <div class="bar"><div class="bar-fill" id="protein-fill"></div></div>
+        </div>
+      </div>
+    </header>
+
+    <main class="page-body" id="diet-body">
+      <div class="section-head">
+        <h2 class="section-title"><span id="diet-title">今日飲食紀錄</span><span class="count" id="diet-count">0 項</span></h2>
+        <button class="ghost-btn" id="clear-diet" type="button">清空今日</button>
+      </div>
+      <div class="card-list" id="diet-list"></div>
+      <p class="hint">點擊卡片上面嘅食物名、熱量或蛋白質就可以直接改。</p>
+    </main>
+
+    <form class="chat-bar" id="diet-form" autocomplete="off">
+      <input class="chat-input" id="diet-input" type="text" placeholder="講下食咗乜，例如：雞胸肉沙律" />
+      <button class="send-btn" id="diet-send" type="submit">送出</button>
+    </form>
+  </section>
+
+  <!-- ================= 訓練日誌頁 ================= -->
+  <section class="page" id="page-workout">
+
+    <header class="page-header">
+      <div class="datebar" id="datebar-workout">
+        <button class="datebar-btn" type="button" data-nav="prev" aria-label="前一日">‹</button>
+        <button class="datebar-mid" type="button" data-nav="today" title="撳一下返今日">
+          <span class="datebar-rel">今日</span>
+          <span class="datebar-date"></span>
+        </button>
+        <button class="datebar-btn" type="button" data-nav="next" aria-label="後一日">›</button>
+      </div>
+
+      <div class="theme-card">
+        <div class="theme-head">
+          <span class="theme-day" id="theme-day">星期一</span>
+          <button class="ghost-btn menu-btn" id="menu-switch" type="button">🔁 切換菜單 / 跳過今日</button>
+        </div>
+        <h2 class="theme-title" id="theme-title">載入訓練主題…</h2>
+        <p class="theme-tip" id="theme-tip"></p>
+        <p class="custom-tag" id="custom-tag" hidden></p>
+        <div class="theme-progress">
+          <span id="workout-progress">已完成 0 / 0 組</span>
+          <div class="bar bar-slim"><div class="bar-fill pink" id="workout-fill"></div></div>
+        </div>
+      </div>
+    </header>
+
+    <main class="page-body" id="workout-body">
+      <h2 class="section-title" id="workout-list-title">今日動作</h2>
+      <div class="card-list" id="exercise-list"></div>
+      <p class="hint">點擊重量／次數可以改；打剔之後會自動開始休息倒數。</p>
+    </main>
+
+    <!-- 組間休息倒數計時器 -->
+    <div class="timer-bar" id="timer-bar">
+      <div class="timer-left">
+        <span class="timer-label" id="timer-label">組間休息</span>
+        <span class="timer-display" id="timer-display">--:--</span>
+      </div>
+      <div class="timer-btns">
+        <button class="chip" type="button" data-rest="60">60s</button>
+        <button class="chip" type="button" data-rest="90">90s</button>
+        <button class="chip" type="button" data-rest="120">120s</button>
+        <button class="chip chip-stop" type="button" id="timer-stop" hidden>停止</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 底部導航欄 ================= -->
+  <nav class="tabbar" id="tabbar">
+    <button class="tab active" type="button" data-tab="chat">
+      <span class="tab-icon">💬</span><span class="tab-text">對話</span>
+    </button>
+    <button class="tab" type="button" data-tab="nutrition">
+      <span class="tab-icon">🍽</span><span class="tab-text">飲食</span>
+    </button>
+    <button class="tab" type="button" data-tab="workout">
+      <span class="tab-icon">🏋</span><span class="tab-text">訓練</span>
+    </button>
+  </nav>
+
+  <!-- ================= 設定彈窗（DeepSeek API Key） ================= -->
+  <div class="modal" id="settings-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="modal-head">
+        <h2 class="modal-title" id="settings-title">⚙ 設定</h2>
+        <button class="modal-close" id="settings-close" type="button" aria-label="關閉設定">✕</button>
+      </div>
+
+      <label class="field" for="settings-key">
+        <span class="field-label">DeepSeek API Key</span>
+        <span class="field-row">
+          <input class="field-input" id="settings-key" type="password" placeholder="sk-xxxxxxxxxxxxxxxx" autocomplete="off" spellcheck="false" />
+          <button class="mini-btn" id="settings-toggle-key" type="button">顯示</button>
+        </span>
+        <span class="field-hint">只會儲存在你部機嘅瀏覽器（localStorage），唔會寫死喺程式碼，亦唔會傳去其他地方。</span>
+      </label>
+
+      <label class="field" for="settings-model">
+        <span class="field-label">模型</span>
+        <input class="field-input" id="settings-model" type="text" list="model-list" placeholder="deepseek-chat" autocomplete="off" spellcheck="false" />
+        <datalist id="model-list">
+          <option value="deepseek-chat"></option>
+          <option value="deepseek-flash"></option>
+          <option value="deepseek-reasoner"></option>
+        </datalist>
+        <span class="field-hint">預設 deepseek-chat；可以揀清單或者自己打字改成其他模型名。</span>
+      </label>
+
+      <div class="settings-status" id="settings-status" hidden></div>
+
+      <div class="modal-actions">
+        <button class="ghost-btn" id="settings-test" type="button">測試連線</button>
+        <button class="ghost-btn danger" id="settings-clear" type="button">清除 Key</button>
+        <button class="send-btn modal-save" id="settings-save" type="button">儲存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 訓練菜單選擇彈窗 ================= -->
+  <div class="modal" id="menu-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="menu-title">
+      <div class="modal-head">
+        <h2 class="modal-title" id="menu-title">🔁 揀訓練菜單</h2>
+        <button class="modal-close" id="menu-close" type="button" aria-label="關閉菜單">✕</button>
+      </div>
+      <p class="field-hint" id="menu-sub">揀星期一至日任何一套護膝菜單，或者直接跳過今日。</p>
+      <div class="menu-list" id="menu-list"></div>
+    </div>
+  </div>
+
+  <!-- Rebecca 彈出提示 -->
+  <div class="toast" id="toast" hidden><span id="toast-text"></span></div>
+</div>
+
+<script src="js/storage.js"></script>
+<script src="js/rebecca.js"></script>
+<script src="js/api.js"></script>
+<script src="js/settings.js"></script>
+<script src="js/datebar.js"></script>
+<script src="js/nutrition.js"></script>
+<script src="js/workout.js"></script>
+<script src="js/chat.js"></script>
+<script src="js/app.js"></script>
+<script src="js/pwa.js"></script>
+</body>
+</html>
