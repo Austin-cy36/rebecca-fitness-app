@@ -1,398 +1,512 @@
 /* ============================================================
-   nutrition.js — 飲食監控頁邏輯
-   進度條計算、卡片新增／修改／刪除、對話輸入框
+   nutrition.js — 飲食記錄頁（全域：Nutrition）
+   四大營養素：熱量 kcal / 蛋白質 protein / 脂肪 fat / 碳水 carbs
+   - 有 API Key 就用 DeepSeek 分析；冇 Key／失敗就自動退回離線食物庫
+   - 頂部四格數據卡＋四條進度條；數字全部可以點擊手動改
    ============================================================ */
 (function (global) {
   'use strict';
 
-  var state = { items: [], goals: null, bubbleText: '', overText: '', over: false, angry: false };
-  var el = {};
-  var bound = false;
-  var busy = false;   /* 等 AI 回覆期間鎖住送出掣，避免重複新增 */
-  var dateHooked = false;
+  var MACROS = [
+    { key: 'kcal', label: '熱量', unit: 'kcal' },
+    { key: 'protein', label: '蛋白質', unit: 'g' },
+    { key: 'fat', label: '脂肪', unit: 'g' },
+    { key: 'carbs', label: '碳水', unit: 'g' }
+  ];
 
-  /* ---------------- 對外：初始化 ---------------- */
-  function init() {
-    el.list = document.getElementById('diet-list');
-    el.body = document.getElementById('diet-body');
-    el.count = document.getElementById('diet-count');
-    el.title = document.getElementById('diet-title');
-    el.bubble = document.getElementById('rebecca-diet-line');
-    el.kcalDone = document.getElementById('kcal-done');
-    el.proteinDone = document.getElementById('protein-done');
-    el.kcalGoal = document.getElementById('kcal-goal');
-    el.proteinGoal = document.getElementById('protein-goal');
-    el.kcalFill = document.getElementById('kcal-fill');
-    el.proteinFill = document.getElementById('protein-fill');
-    el.form = document.getElementById('diet-form');
-    el.input = document.getElementById('diet-input');
-    el.send = document.getElementById('diet-send');
-    el.clear = document.getElementById('clear-diet');
+  var els = {};
+  var state = { dateKey: null, items: [], busy: false };
+  var ready = false;
 
-    state.goals = RBStorage.getGoals();
-    state.bubbleText = Rebecca.greeting();
-    state.overText = Rebecca.over();
-    load(true);
+  function $(id) { return document.getElementById(id); }
 
-    if (!bound) {
-      bound = true;
-      bindEvents();
-    }
-    hookDate();
-    render();
+  function today() { return global.RBStorage.todayKey(); }
+
+  /* ---------------- 小工具 ---------------- */
+  function toNum(v) {
+    var n = parseInt(v, 10);
+    if (!isFinite(n) || n < 0) return 0;
+    return n;
   }
 
-  function refresh() {
-    state.goals = RBStorage.getGoals();
-    load(true);
-    render();
-  }
-
-  /* 日期一轉（datebar.js 通知）就重新讀嗰日嘅紀錄 */
-  function hookDate() {
-    if (dateHooked || typeof RBDate !== 'object') return;
-    dateHooked = true;
-    RBDate.onChange(function () { onDateChange(); });
-  }
-
-  function onDateChange() {
-    state.bubbleText = neutralLine();
-    state.overText = Rebecca.over();
-    state.over = false;
-    state.angry = false;
-    load(false);
-    render();
-    if (el.body) el.body.scrollTop = 0;
-  }
-
-  /* 未超標／冇特別情況時嘅中性對白：睇過去嘅日子講「翻舊帳」，未來就當計劃 */
-  function neutralLine() {
-    return RBDate.key() < RBDate.today() ? Rebecca.pastDay() : Rebecca.greeting();
-  }
-
-  /* ---------------- 資料 ---------------- */
-  function load(allowSeed) {
-    var saved = RBStorage.getDiet(RBDate.key());
-    /* 示範資料只會喺「今日」第一次開先自動播 */
-    if (saved === null && allowSeed && RBDate.isToday()) {
-      state.items = demoItems();
-      persist();
-    } else {
-      state.items = saved || [];
-    }
-  }
-
-  function persist() {
-    RBStorage.saveDiet(state.items, RBDate.key());
-  }
-
-  /* 第一次開 App 嘅示範資料（等你即刻見到效果，可以按「清空今日」刪走） */
-  function demoItems() {
-    return [
-      { id: RBStorage.uid('food'), name: '燕麥 + 乳清蛋白', kcal: 380, protein: 32, time: '08:10', source: 'offline',
-        comment: '早餐肯食蛋白質，算你有救。' },
-      { id: RBStorage.uid('food'), name: '雞胸肉沙律', kcal: 420, protein: 46, time: '12:40', source: 'offline',
-        comment: '正經嘢。呢種先叫燃料，唔係垃圾。' },
-      { id: RBStorage.uid('food'), name: '珍珠奶茶', kcal: 520, protein: 4, time: '15:30', source: 'offline',
-        comment: Rebecca.commentFor('junk') }
-    ];
-  }
-
-  function totals() {
-    var kcal = 0, protein = 0;
-    state.items.forEach(function (item) {
-      kcal += Number(item.kcal) || 0;
-      protein += Number(item.protein) || 0;
-    });
-    return { kcal: Math.round(kcal), protein: Math.round(protein) };
-  }
-
-  function clock(d) {
-    var h = d.getHours(), m = d.getMinutes();
+  function timeNow() {
+    var d = new Date();
+    var h = d.getHours();
+    var m = d.getMinutes();
     return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m;
   }
 
-  /* ---------------- 事件綁定（只綁一次） ---------------- */
-  function bindEvents() {
-    el.form.addEventListener('submit', handleSubmit);
-    el.clear.addEventListener('click', handleClear);
-
-    RBUI.makeEditable(el.kcalGoal, {
-      type: 'number',
-      onCommit: function (raw) { saveGoal('kcal', raw); }
+  function totals(items) {
+    var t = { kcal: 0, protein: 0, fat: 0, carbs: 0 };
+    (items || []).forEach(function (it) {
+      t.kcal += toNum(it.kcal);
+      t.protein += toNum(it.protein);
+      t.fat += toNum(it.fat);
+      t.carbs += toNum(it.carbs);
     });
-    RBUI.makeEditable(el.proteinGoal, {
-      type: 'number',
-      onCommit: function (raw) { saveGoal('protein', raw); }
-    });
+    return t;
   }
 
-  function saveGoal(field, raw) {
-    var value = Math.round(RBUI.parseNumber(raw));
-    if (value <= 0) {
-      el.kcalGoal.textContent = state.goals.kcal;
-      el.proteinGoal.textContent = state.goals.protein;
-      renderStats();
-      return;
+  /* 任何一日嘅合計（由 localStorage 讀，唔受現時顯示日期影響） */
+  function totalsOf(dateKey) {
+    var key = dateKey || today();
+    var stored = global.RBStorage.getDiet(key);
+    return totals(Array.isArray(stored) ? stored : []);
+  }
+
+  /* ---------------- 首次使用示範紀錄 ---------------- */
+  function seedIfNeeded(key) {
+    if (key !== today()) return null;
+    var stored = global.RBStorage.getDiet(key);
+    if (stored && stored.length) return stored;
+    if (global.RBStorage.read('seeded', false)) return stored || [];
+
+    var demo = [
+      {
+        id: global.RBStorage.uid('food'),
+        name: '燕麥（1 碗）+ 希臘乳酪（150g）',
+        kcal: 258, protein: 20, fat: 7, carbs: 33,
+        tag: 'good',
+        comment: '呢一餐揀得好。蛋白質夠，肌肉會記住。',
+        time: '08:20', src: 'demo'
+      },
+      {
+        id: global.RBStorage.uid('food'),
+        name: '雞胸肉沙律',
+        kcal: 420, protein: 46, fat: 12, carbs: 18,
+        tag: 'good',
+        comment: '食得聰明。多謝你聽我講。',
+        time: '12:40', src: 'demo'
+      }
+    ];
+    global.RBStorage.write('seeded', true);
+    global.RBStorage.saveDiet(demo, key);
+    return demo;
+  }
+
+  function load(key) {
+    state.dateKey = key;
+    var stored = global.RBStorage.getDiet(key);
+    if (stored === null || (Array.isArray(stored) && !stored.length && key === today())) {
+      var seeded = seedIfNeeded(key);
+      if (seeded && seeded.length) stored = seeded;
     }
-    state.goals[field] = value;
-    RBStorage.saveGoals(state.goals);
+    state.items = Array.isArray(stored) ? stored : [];
     render();
   }
 
-  /* 送出期間鎖住輸入框同送出掣 */
-  function setBusy(on) {
-    busy = on;
-    if (el.send) {
-      el.send.disabled = on;
-      el.send.textContent = on ? '…' : '送出';
-    }
-    el.input.disabled = on;
+  function persist() {
+    global.RBStorage.saveDiet(state.items, state.dateKey);
   }
+  /* ---------------- 氣泡文字 ---------------- */
+  function bubbleText(total, goals) {
+    if (!state.items.length) return global.Rebecca.emptyDiet();
+    if (total.kcal > goals.kcal) return global.Rebecca.over();
 
-  /* 砌一張新卡：有 AI 結果就用 AI，否則用離線食物庫 */
-  function buildItem(text, ai, triedAI) {
-    var item = {
-      id: RBStorage.uid('food'),
-      time: clock(new Date()),
-      source: ai ? 'ai' : 'offline'
-    };
-
-    if (ai) {
-      item.name = ai.name;
-      item.kcal = ai.kcal;
-      item.protein = ai.protein;
-      item.comment = ai.comment;
-      return item;
-    }
-
-    var off = Rebecca.analyze(text);
-    if (off) {
-      item.name = off.name;
-      item.kcal = off.kcal;
-      item.protein = off.protein;
-      item.comment = off.comment;
-      return item;
-    }
-
-    /* AI 同離線都認唔到：照開卡，叫你手動改數字 */
-    item.name = text;
-    item.kcal = 0;
-    item.protein = 0;
-    item.comment = triedAI && RBAI.lastError()
-      ? 'AI 唔通，我手上個食物庫都唔識呢樣。你自己改數字啦。'
-      : Rebecca.unknownFood();
-    return item;
-  }
-
-  function finishSubmit(item, fallbackReason, targetKey) {
-    var key = targetKey || RBDate.key();
-    var here = key === RBDate.key();
-
-    if (here) {
-      state.items.push(item);
-      persist();
-      state.bubbleText = item.comment;
-      render();
+    var remainK = goals.kcal - total.kcal;
+    var remainP = goals.protein - total.protein;
+    var s = '今日 ' + total.kcal + ' / ' + goals.kcal + ' kcal';
+    if (remainP > 0) {
+      s += '，蛋白質 ' + total.protein + ' / ' + goals.protein + ' g（仲差 ' + remainP + ' g，記得補）';
     } else {
-      /* 你已經轉咗去第二日：照樣寫入你當初打字嗰日，唔會擾亂而家睇緊嘅畫面 */
-      var list = RBStorage.getDiet(key) || [];
-      list.push(item);
-      RBStorage.saveDiet(list, key);
+      s += '，蛋白質 ' + total.protein + ' / ' + goals.protein + ' g（夠喇）';
     }
-
-    el.input.value = '';
-    el.input.blur();
-
-    RBUI.toast(
-      fallbackReason
-        ? 'Rebecca：' + item.comment + '（AI 唔通：' + fallbackReason + '，用咗離線估算）'
-        : 'Rebecca：' + item.comment,
-      fallbackReason ? 5200 : 2800
-    );
-    /* 新卡排最頂，所以捲返頂等用戶即刻見到 */
-    if (here) el.body.scrollTop = 0;
+    if (remainK > 0) s += '。仲可以食大約 ' + remainK + ' kcal。';
+    else s += '。熱量用晒喇，食輕啲。';
+    return s;
   }
 
-  /* 流程：有 Key 先問 DeepSeek → 失敗／冇 Key 自動退回離線分析 */
-  function handleSubmit(e) {
-    e.preventDefault();
-    if (busy) return;
+  /* ---------------- 頂部四格 ---------------- */
+  function renderStats(total, goals) {
+    MACROS.forEach(function (m) {
+      var doneEl = $(m.key + '-done');
+      var goalEl = $(m.key + '-goal');
+      var fillEl = $(m.key + '-fill');
+      var statEl = doneEl ? doneEl.closest('.stat') : null;
 
-    var text = el.input.value.trim();
-    if (!text) return;
+      var goal = toNum(goals[m.key]) || 1;
+      var done = total[m.key] || 0;
 
-    /* 記住你打字嗰刻睇緊邊一日，AI 回覆前你轉咗日期都唔會插錯 */
-    var targetKey = RBDate.key();
-    var useAI = typeof RBAI === 'object' && RBAI.hasKey();
-
-    if (!useAI) {
-      finishSubmit(buildItem(text, null, false), '', targetKey);
-      return;
-    }
-
-    setBusy(true);
-    el.bubble.textContent = 'Rebecca：等我計下數，唔好催。';
-
-    RBAI.analyzeFood(text).then(function (ai) {
-      setBusy(false);
-      var reason = ai ? '' : (RBAI.lastError() || '未知原因');
-      finishSubmit(buildItem(text, ai, true), reason, targetKey);
-    }, function () {
-      /* 理論上唔會行到（api.js 內部已 catch），但都包底 */
-      setBusy(false);
-      finishSubmit(buildItem(text, null, true), 'AI 呼叫出錯', targetKey);
-    });
-  }
-
-  function handleClear() {
-    if (!state.items.length) return;
-    var label = RBDate.isToday() ? '今日' : RBDate.dateLabel();
-    if (!global.confirm('真係清空' + label + '所有飲食紀錄？（Rebecca：清得咁爽，唔好後悔。）')) return;
-    state.items = [];
-    persist();
-    state.bubbleText = Rebecca.emptyDiet();
-    state.over = false;
-    render();
-  }
-
-  function removeItem(id) {
-    state.items = state.items.filter(function (item) { return item.id !== id; });
-    persist();
-    render();
-    RBUI.toast('Rebecca：刪走咗。下次食之前諗清楚。');
-  }
-
-  /* ---------------- 畫面 ---------------- */
-  /* 標題／清空掣／輸入框提示跟住日期變 */
-  function syncDateUi() {
-    var today = RBDate.isToday();
-    if (el.title) el.title.textContent = today ? '今日飲食紀錄' : RBDate.dateLabel() + ' 飲食紀錄';
-    if (el.clear) el.clear.textContent = today ? '清空今日' : '清空呢日';
-    if (el.input) {
-      el.input.placeholder = today
-        ? '講下食咗乜，例如：雞胸肉沙律'
-        : '補記 ' + RBDate.dateLabel() + ' 食咗乜…';
-    }
-  }
-
-  function render() {
-    syncDateUi();
-
-    /* 熱量超標 → Rebecca 即刻開火；返落目標以內 → 換返正常語氣 */
-    var t = totals();
-    var over = !!(state.goals.kcal && t.kcal > state.goals.kcal);
-
-    if (over && state.bubbleText !== state.overText) state.bubbleText = state.overText;
-    else if (!over && state.over) state.bubbleText = neutralLine();
-
-    state.over = over;
-    state.angry = over;
-
-    renderStats();
-    renderBubble();
-    renderCards();
-    el.count.textContent = state.items.length + ' 項';
-  }
-
-  function renderBubble() {
-    el.bubble.textContent = state.bubbleText || Rebecca.greeting();
-    el.bubble.classList.toggle('angry', !!state.angry);
-  }
-
-  function renderStats() {
-    var t = totals();
-    var goals = state.goals;
-
-    el.kcalDone.textContent = t.kcal;
-    el.proteinDone.textContent = t.protein;
-    el.kcalGoal.textContent = goals.kcal;
-    el.proteinGoal.textContent = goals.protein;
-
-    setBar(el.kcalFill, goals.kcal ? t.kcal / goals.kcal : 0);
-    setBar(el.proteinFill, goals.protein ? t.protein / goals.protein : 0);
-  }
-
-  function setBar(node, ratio) {
-    var pct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
-    node.style.width = pct + '%';
-    node.classList.toggle('over', ratio > 1);
-  }
-
-  function renderCards() {
-    el.list.innerHTML = '';
-
-    if (!state.items.length) {
-      var empty = document.createElement('div');
-      empty.className = 'empty-state';
-      empty.innerHTML =
-        '<p class="empty-title">' + (RBDate.isToday() ? '今日乜都未食？' : '呢日冇飲食紀錄') + '</p>' +
-        '<p class="empty-sub">' + RBUI.escapeHtml(Rebecca.emptyDiet()) + '</p>';
-      el.list.appendChild(empty);
-      return;
-    }
-
-    /* 最新嗰張放最上面，方便即刻睇到 */
-    state.items.slice().reverse().forEach(function (item) {
-      el.list.appendChild(buildCard(item));
-    });
-  }
-
-  function buildCard(item) {
-    var esc = RBUI.escapeHtml;
-    var card = document.createElement('article');
-    card.className = 'food-card';
-    card.dataset.id = item.id;
-
-    card.innerHTML =
-      '<button class="card-del" type="button" aria-label="刪除這項紀錄">🗑</button>' +
-      '<div class="food-head">' +
-        '<span class="food-name" data-field="name">' + esc(item.name) + '</span>' +
-        '<span class="food-time">' + esc(item.time || '') + '</span>' +
-        '<span class="food-src' + (item.source === 'ai' ? ' ai' : '') + '">' +
-          (item.source === 'ai' ? '🤖 AI' : '📴 離線') +
-        '</span>' +
-      '</div>' +
-      '<div class="food-numbers">' +
-        '<div class="num-block">' +
-          '<span class="num" data-field="kcal">' + (Number(item.kcal) || 0) + '</span>' +
-          '<span class="unit">kcal</span>' +
-        '</div>' +
-        '<div class="num-block pink">' +
-          '<span class="num" data-field="protein">' + (Number(item.protein) || 0) + '</span>' +
-          '<span class="unit">g 蛋白質</span>' +
-        '</div>' +
-      '</div>' +
-      (item.comment ? '<p class="food-comment">Rebecca：' + esc(item.comment) + '</p>' : '');
-
-    card.querySelector('.card-del').addEventListener('click', function () {
-      removeItem(item.id);
-    });
-
-    bindField(card, item, 'name');
-    bindField(card, item, 'kcal');
-    bindField(card, item, 'protein');
-
-    return card;
-  }
-
-  function bindField(card, item, field) {
-    var node = card.querySelector('[data-field="' + field + '"]');
-    RBUI.makeEditable(node, {
-      type: field === 'name' ? 'text' : 'number',
-      onCommit: function (raw) {
-        if (field === 'name') {
-          var name = String(raw).trim();
-          if (name) item.name = name;
-        } else {
-          item[field] = Math.max(0, Math.round(RBUI.parseNumber(raw)));
-        }
-        persist();
-        render();    /* 改完即刻重算頂部兩條進度條 */
+      if (doneEl) doneEl.textContent = String(done);
+      if (goalEl) goalEl.textContent = String(goal);
+      if (fillEl) {
+        var pct = Math.min(100, Math.round(done / goal * 100));
+        fillEl.style.width = pct + '%';
+        if (done > goal) fillEl.classList.add('over');
+        else fillEl.classList.remove('over');
+      }
+      if (statEl) {
+        if (done > goal) statEl.classList.add('is-over');
+        else statEl.classList.remove('is-over');
       }
     });
   }
 
-  global.Nutrition = { init: init, refresh: refresh };
+  /* ---------------- 食物卡 ---------------- */
+  function srcLabel(src) {
+    if (src === 'ai') return 'AI 分析';
+    if (src === 'offline') return '離線估算';
+    if (src === 'demo') return '示範';
+    return '手動';
+  }
 
+  function numBlock(item, field, unit) {
+    var wrap = document.createElement('div');
+    wrap.className = 'num-block ' + field;
+
+    var num = document.createElement('span');
+    num.className = 'num editable';
+    num.setAttribute('data-edit', field);
+    num.setAttribute('data-id', item.id);
+    num.textContent = String(toNum(item[field]));
+    wrap.appendChild(num);
+
+    var u = document.createElement('span');
+    u.className = 'num-unit';
+    u.textContent = unit;
+    wrap.appendChild(u);
+
+    return wrap;
+  }
+
+  function buildCard(item) {
+    var card = document.createElement('div');
+    card.className = 'food-card' + (item.tag === 'junk' ? ' junk' : '');
+    card.setAttribute('data-id', item.id);
+
+    var del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'card-del';
+    del.setAttribute('data-del', item.id);
+    del.setAttribute('aria-label', '刪除');
+    del.textContent = '🗑';
+    card.appendChild(del);
+
+    var head = document.createElement('div');
+    head.className = 'food-head';
+    card.appendChild(head);
+
+    var name = document.createElement('div');
+    name.className = 'food-name';
+    name.textContent = item.name || '未命名食物';
+    head.appendChild(name);
+
+    var time = document.createElement('div');
+    time.className = 'food-time';
+    time.textContent = (item.time || '--:--') + ' · ' + srcLabel(item.src);
+    head.appendChild(time);
+
+    var numbers = document.createElement('div');
+    numbers.className = 'food-numbers';
+    numbers.appendChild(numBlock(item, 'kcal', 'kcal'));
+    numbers.appendChild(numBlock(item, 'protein', 'g 蛋白'));
+    numbers.appendChild(numBlock(item, 'fat', 'g 脂肪'));
+    numbers.appendChild(numBlock(item, 'carbs', 'g 碳水'));
+    card.appendChild(numbers);
+
+    if (item.comment) {
+      var comment = document.createElement('p');
+      comment.className = 'food-comment';
+      comment.textContent = item.comment;
+      card.appendChild(comment);
+    }
+
+    return card;
+  }
+
+  function renderList() {
+    if (!els.list) return;
+    els.list.innerHTML = '';
+
+    if (!state.items.length) {
+      var empty = document.createElement('div');
+      empty.className = 'empty-state';
+      var t = document.createElement('div');
+      t.className = 'empty-title';
+      t.textContent = '未有紀錄';
+      var sub = document.createElement('div');
+      sub.className = 'empty-sub';
+      sub.textContent = '講下你食咗咩，例如「雞胸肉 150g + 白飯一碗」。';
+      empty.appendChild(t);
+      empty.appendChild(sub);
+      els.list.appendChild(empty);
+      return;
+    }
+
+    state.items.forEach(function (item) {
+      els.list.appendChild(buildCard(item));
+    });
+  }
+
+  function render() {
+    if (!ready) return;
+    var goals = global.RBStorage.getGoals();
+    var total = totals(state.items);
+
+    renderStats(total, goals);
+    renderList();
+
+    if (els.count) {
+      els.count.textContent = state.items.length ? (state.items.length + ' 項') : '0 項';
+    }
+    if (els.bubble) {
+      els.bubble.textContent = bubbleText(total, goals);
+      if (total.kcal > goals.kcal) els.bubble.classList.add('over');
+      else els.bubble.classList.remove('over');
+    }
+    if (els.title) {
+      var label = global.RBDate ? global.RBDate.relLabel(state.dateKey) : '';
+      els.title.textContent = label ? (label + '嘅飲食紀錄') : '今日嘅飲食紀錄';
+    }
+  }
+  /* ---------------- 加入／刪除紀錄 ---------------- */
+  function setBusy(flag) {
+    state.busy = !!flag;
+    if (!els.send) return;
+    els.send.disabled = state.busy;
+    els.send.textContent = state.busy ? '分析中…' : '記錄';
+  }
+
+  function addItem(parsed, src) {
+    var item = {
+      id: global.RBStorage.uid('food'),
+      name: parsed.name || '未命名食物',
+      kcal: toNum(parsed.kcal),
+      protein: toNum(parsed.protein),
+      fat: toNum(parsed.fat),
+      carbs: toNum(parsed.carbs),
+      tag: parsed.tag || '',
+      comment: parsed.comment || '',
+      time: timeNow(),
+      src: src || 'manual'
+    };
+    state.items.push(item);
+    persist();
+    render();
+    if (els.input) els.input.value = '';
+    if (item.comment) global.RBUI.toast(item.comment);
+  }
+
+  /* 對外：加入一項食物（對話頁霓虹卡片「加入今日飲食」用）
+     parsed = { name, kcal, protein, fat, carbs, tag, comment }；src = 'ai' | 'offline' | 'manual'
+     寫入 rebecca.diet.YYYY-MM-DD（預設今日）；如果畫面正顯示嗰日就即時重畫四項進度條 */
+  function addFood(parsed, src, dateKey) {
+    var p = parsed || {};
+    var key = dateKey || today();
+    var item = {
+      id: global.RBStorage.uid('food'),
+      name: p.name ? String(p.name).slice(0, 60) : '未命名食物',
+      kcal: toNum(p.kcal),
+      protein: toNum(p.protein),
+      fat: toNum(p.fat),
+      carbs: toNum(p.carbs),
+      tag: p.tag || '',
+      comment: p.comment || '',
+      time: timeNow(),
+      src: src || 'ai'
+    };
+
+    var stored = global.RBStorage.getDiet(key);
+    var list = stored ? stored.slice() : [];
+    list.push(item);
+    if (!global.RBStorage.saveDiet(list, key)) return null;
+    global.RBStorage.write('seeded', true);
+
+    if (state.dateKey === key) {
+      state.items = list;
+      render();
+    }
+    return item;
+  }
+
+  function deleteItem(id) {
+    var before = state.items.length;
+    state.items = state.items.filter(function (it) { return it.id !== id; });
+    if (state.items.length === before) return;
+    persist();
+    render();
+    global.RBUI.toast('刪咗喇。想再記返就再講一次。');
+  }
+
+  /* 清空呢一日嘅全部紀錄（Rebecca 保留功能） */
+  function clearDay() {
+    if (!state.items.length) {
+      global.RBUI.toast('呢日一張卡都冇，你想清咩？', 2800);
+      return;
+    }
+    if (global.confirm && !global.confirm('清空呢一日嘅全部飲食紀錄？清咗就救唔返。')) return;
+    state.items = [];
+    persist();
+    render();
+    global.RBUI.toast('清空咗。重新記過，唔好又填返啲垃圾落去。', 3400);
+  }
+
+  function offlineFrom(text, note) {
+    var res = global.Rebecca.analyze(text);
+    if (res) {
+      addItem(res, 'offline');
+    } else {
+      addItem({
+        name: text.slice(0, 40),
+        kcal: 0, protein: 0, fat: 0, carbs: 0,
+        tag: '',
+        comment: global.Rebecca.unknownFood()
+      }, 'manual');
+    }
+    if (note) global.RBUI.toast(note);
+  }
+
+  function handleSubmit() {
+    if (state.busy) return;
+    var text = els.input ? String(els.input.value || '').trim() : '';
+    if (!text) {
+      if (els.input) els.input.focus();
+      return;
+    }
+
+    setBusy(true);
+
+    if (!global.RBAI.hasKey()) {
+      offlineFrom(text, '未填 API Key，我用食物庫幫你估算。');
+      setBusy(false);
+      return;
+    }
+
+    global.RBAI.analyzeFood(text).then(function (parsed) {
+      addItem(parsed, 'ai');
+      setBusy(false);
+    }, function (err) {
+      var msg = (err && err.message) ? err.message : '未知錯誤';
+      offlineFrom(text, 'AI 唔通（' + msg + '），我用食物庫幫你估算。');
+      setBusy(false);
+    });
+  }
+
+  /* ---------------- 點擊即改（共用） ---------------- */
+  function inlineEdit(el, value, onCommit) {
+    if (el.getAttribute('data-editing') === '1') return;
+    el.setAttribute('data-editing', '1');
+
+    var parent = el.parentNode;
+    var input = document.createElement('input');
+    input.type = 'number';
+    input.className = 'inline-input';
+    input.min = '0';
+    input.step = '1';
+    input.setAttribute('inputmode', 'numeric');
+    input.value = String(value);
+
+    var cancelled = false;
+    var finished = false;
+
+    function finish(commit) {
+      if (finished) return;
+      finished = true;
+      var n = parseInt(input.value, 10);
+      var ok = commit && !cancelled && isFinite(n) && n >= 0 && n !== Number(value);
+      if (parent && input.parentNode === parent) parent.replaceChild(el, input);
+      el.removeAttribute('data-editing');
+      if (ok) onCommit(n);
+    }
+
+    input.addEventListener('blur', function () { finish(true); });
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
+      else if (e.key === 'Escape') { cancelled = true; input.blur(); }
+    });
+
+    parent.replaceChild(input, el);
+    input.focus();
+    if (input.select) input.select();
+  }
+
+  function onListClick(e) {
+    var t = e.target;
+    var delBtn = t.closest ? t.closest('[data-del]') : null;
+    if (delBtn) {
+      deleteItem(delBtn.getAttribute('data-del'));
+      return;
+    }
+    var numEl = t.closest ? t.closest('.num[data-edit]') : null;
+    if (numEl) {
+      var field = numEl.getAttribute('data-edit');
+      var id = numEl.getAttribute('data-id');
+      var item = null;
+      for (var i = 0; i < state.items.length; i++) {
+        if (state.items[i].id === id) { item = state.items[i]; break; }
+      }
+      if (!item) return;
+      inlineEdit(numEl, item[field], function (val) {
+        item[field] = val;
+        persist();
+        render();
+      });
+    }
+  }
+
+  function bindGoals() {
+    var nodes = document.querySelectorAll('.goal[data-goal]');
+    for (var i = 0; i < nodes.length; i++) {
+      (function (node) {
+        node.addEventListener('click', function () {
+          var key = node.getAttribute('data-goal');
+          var goals = global.RBStorage.getGoals();
+          inlineEdit(node, goals[key], function (val) {
+            var patch = {};
+            patch[key] = val;
+            global.RBStorage.saveGoals(patch);
+            render();
+            if (global.Settings && global.Settings.syncFromStorage) global.Settings.syncFromStorage();
+            global.RBUI.toast(global.Rebecca.goalSaved());
+          });
+        });
+      })(nodes[i]);
+    }
+  }
+
+  /* ---------------- 初始化 ---------------- */
+  function init() {
+    els.list = $('diet-list');
+    els.count = $('diet-count');
+    els.input = $('meal-input');
+    els.send = $('meal-send');
+    els.bubble = $('diet-bubble');
+    els.title = $('diet-title');
+
+    ready = true;
+
+    if (els.send) els.send.addEventListener('click', handleSubmit);
+    if (els.input) {
+      els.input.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          handleSubmit();
+        }
+      });
+    }
+    if (els.list) els.list.addEventListener('click', onListClick);
+    bindGoals();
+
+    var clearBtn = $('clear-diet');
+    if (clearBtn) clearBtn.addEventListener('click', clearDay);
+
+    if (global.RBDate) {
+      global.RBDate.register('nutrition', function (key) { load(key); });
+      load(global.RBDate.current('nutrition'));
+    } else {
+      load(today());
+    }
+  }
+
+  global.Nutrition = {
+    init: init,
+    load: load,
+    setDate: function (key) { load(key); },
+    refresh: function () { render(); },
+    addFood: addFood,
+    clearDay: clearDay,
+    totalsOf: totalsOf,
+    todayTotals: function () { return totalsOf(today()); },
+    state: function () { return state; }
+  };
 })(window);

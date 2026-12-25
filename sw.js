@@ -9,7 +9,7 @@
    ============================================================ */
 'use strict';
 
-var CACHE_VERSION = 'v4';
+var CACHE_VERSION = 'v9';
 var CACHE_PREFIX = 'rebecca-cache-';
 var CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
 
@@ -22,9 +22,13 @@ var PRECACHE = [
   'js/api.js',
   'js/settings.js',
   'js/datebar.js',
+  'js/exercises.js',
+  'js/guide.js',
+  'js/library.js',
   'js/nutrition.js',
   'js/workout.js',
   'js/chat.js',
+  'js/mood.js',
   'js/app.js',
   'js/pwa.js',
   'manifest.json',
@@ -98,6 +102,10 @@ self.addEventListener('fetch', function (event) {
   /* 跨網域請求（DeepSeek API：https://api.deepseek.com/...）
      → 唔攔截、唔快取，永遠即時上網，確保 AI 回覆唔會用舊資料 */
   if (url.origin !== self.location.origin) return;
+
+  /* 教學示範影片（.mp4 等）唔快取、唔攔截：
+     一來檔案大，二來想更新示範片時唔使等快取版本過期 */
+  if (/\.(mp4|webm|mov)$/i.test(url.pathname)) return;
 
   /* 1) 開網頁：network-first，失敗就回快取外殼 */
   if (request.mode === 'navigate') {

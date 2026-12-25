@@ -1,160 +1,184 @@
 /* ============================================================
-   datebar.js — 日期切換（全域：RBDate）
-   飲食頁同訓練頁共用同一個「而家睇緊邊一日」。
-   所有資料 key 都係 YYYY-MM-DD（本機時間），所以睇返舊日子 ＝ 讀舊 key。
+   datebar.js — 日期切換條（全域：RBDate）
+   飲食頁同訓練頁各有一條，可以睇返過去日子嘅紀錄。
+   只能去「今日」或者之前，唔可以睇未來。
    ============================================================ */
 (function (global) {
   'use strict';
 
-  var KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
-  var WEEK_NAME = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
-  var REL = { '-2': '前日', '-1': '尋日', '0': '今日', '1': '聽日', '2': '後日' };
+  var PAGE_LABELS = { nutrition: '飲食', workout: '訓練' };
+  var handlers = {};        /* page -> function(dateKey) */
+  var dates = {};           /* page -> 'YYYY-MM-DD' */
+  var WEEK = ['週日', '週一', '週二', '週三', '週四', '週五', '週六'];
 
-  var viewDate = startOfDay(new Date());
-  var listeners = [];
-  var bound = false;
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
 
-  function startOfDay(d) {
-    return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  function todayKey() {
+    return global.RBStorage.todayKey();
   }
 
-  function keyOf(d) {
-    return RBStorage.todayKey(d);
+  function parseKey(key) {
+    var p = String(key || '').split('-');
+    if (p.length !== 3) return new Date();
+    var d = new Date(parseInt(p[0], 10), parseInt(p[1], 10) - 1, parseInt(p[2], 10));
+    return isNaN(d.getTime()) ? new Date() : d;
   }
 
-  /* 'YYYY-MM-DD' → Date（本機午夜）；唔合格就回傳今日 */
-  function parse(key) {
-    if (!KEY_RE.test(String(key || ''))) return startOfDay(new Date());
-    var p = String(key).split('-');
-    return new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]));
+  function addDays(key, delta) {
+    var d = parseKey(key);
+    d.setDate(d.getDate() + delta);
+    return global.RBStorage.todayKey(d);
   }
 
-  /* 睇緊嗰日嘅 key */
-  function key() {
-    return keyOf(viewDate);
+  function monthDay(key) {
+    var d = parseKey(key);
+    return (d.getMonth() + 1) + ' 月 ' + d.getDate() + ' 日';
   }
 
-  function isToday() {
-    return key() === RBStorage.todayKey();
+  /* 相對稱呼：今日 / 昨日 / 前日 / 明日 / 12 月 20 日 */
+  function relLabel(key) {
+    var today = todayKey();
+    if (key === today) return '今日';
+    if (key === addDays(today, -1)) return '昨日';
+    if (key === addDays(today, -2)) return '前日';
+    if (key === addDays(today, 1)) return '明日';
+    return monthDay(key) + ' · ' + WEEK[parseKey(key).getDay()];
   }
 
-  /* 兩日相差幾多日（用「日」計，唔受夏令時間影響） */
-  function diffDays(a, b) {
-    return Math.round((startOfDay(a).getTime() - startOfDay(b).getTime()) / 86400000);
+  /* 完整日期：2026 年 12 月 24 日 · 週四 */
+  function dateLabel(key) {
+    var d = parseKey(key);
+    return d.getFullYear() + ' 年 ' + (d.getMonth() + 1) + ' 月 ' + d.getDate()
+      + ' 日 · ' + WEEK[d.getDay()];
   }
 
-  function relLabel(d) {
-    return REL[String(diffDays(d, new Date()))] || '';
+  function el(page) {
+    return document.querySelector('[data-datebar="' + page + '"]');
   }
 
-  function dateText(d) {
-    var year = d.getFullYear() === new Date().getFullYear() ? '' : d.getFullYear() + '年';
-    return year + (d.getMonth() + 1) + '月' + d.getDate() + '日';
+  function render(page) {
+    var box = el(page);
+    if (!box) return;
+    var key = dates[page] || todayKey();
+    var isToday = (key === todayKey());
+    box.className = 'datebar' + (isToday ? '' : ' not-today');
+    var rel = box.querySelector('.datebar-rel');
+    var full = box.querySelector('.datebar-date');
+    var todayBtn = box.querySelector('.datebar-today');
+    var nextBtn = box.querySelector('[data-step="1"]');
+    if (rel) rel.textContent = relLabel(key);
+    if (full) full.textContent = dateLabel(key);
+    if (todayBtn) todayBtn.hidden = isToday;
+    if (nextBtn) {
+      nextBtn.disabled = isToday;
+      nextBtn.setAttribute('aria-disabled', isToday ? 'true' : 'false');
+    }
   }
 
-  /* ---------------- 通知其他模組 ---------------- */
-  function notify() {
-    listeners.forEach(function (fn) {
-      try { fn(key()); } catch (e) { console.warn('[RBDate] listener 出錯', e); }
-    });
+  function notify(page, key) {
+    var fn = handlers[page];
+    if (typeof fn === 'function') {
+      try { fn(key); } catch (e) { console.warn('[RBDate] 回呼出錯', e); }
+    }
   }
 
-  function onChange(fn) {
-    if (typeof fn === 'function') listeners.push(fn);
+  function setDate(page, key, silent) {
+    dates[page] = key;
+    render(page);
+    if (!silent) notify(page, key);
   }
 
-  /* ---------------- 改日期 ---------------- */
-  function setDate(next, silent) {
-    var d = startOfDay(next instanceof Date ? next : parse(next));
-    if (keyOf(d) === key()) return false;
-    viewDate = d;
-    updateBars();
-    if (!silent) notify();
-    return true;
+  /* 註冊某頁嘅更新函數（Nutrition / Workout 喺 init 時呼叫） */
+  function register(page, handler) {
+    handlers[page] = handler;
+    if (!dates[page]) dates[page] = todayKey();
+    render(page);
   }
 
-  function shift(days) {
-    var d = new Date(viewDate.getTime());
-    d.setDate(d.getDate() + (parseInt(days, 10) || 0));
-    setDate(d);
+  function current(page) {
+    if (!dates[page]) dates[page] = todayKey();
+    return dates[page];
   }
 
-  function setToday() {
-    return setDate(new Date());
+  function isToday(page) {
+    return current(page) === todayKey();
   }
 
-  /* 過咗午夜：如果你當時睇緊「舊嘅今日」，就跟住去新嘅今日 */
-  function followToday(previousTodayKey) {
-    var followed = key() === previousTodayKey;
-    if (followed) viewDate = startOfDay(new Date());
-    updateBars();
-    return followed;
+  function shift(page, delta) {
+    var cur = current(page);
+    var today = todayKey();
+    var next = addDays(cur, delta);
+    /* 唔准去未來 */
+    if (next > today) next = today;
+    if (next === cur) {
+      if (delta > 0) global.RBUI.toast('未來嘅日子仲未發生，我唔識計。');
+      return;
+    }
+    var wasToday = (cur === today);
+    dates[page] = next;
+    render(page);
+    notify(page, next);
+    if (next === today) {
+      global.RBUI.toast(global.Rebecca.backToToday());
+    } else if (wasToday) {
+      global.RBUI.toast(global.Rebecca.pastDay());
+    }
   }
 
-  /* ---------------- 畫面 ---------------- */
-  function updateBars() {
-    var d = viewDate;
-    var today = isToday();
-    var rel = relLabel(d);
-    var weekday = WEEK_NAME[d.getDay()];
-    var text = dateText(d);
-
-    Array.prototype.forEach.call(document.querySelectorAll('.datebar'), function (bar) {
-      var relNode = bar.querySelector('.datebar-rel');
-      var dateNode = bar.querySelector('.datebar-date');
-
-      if (relNode) relNode.textContent = rel || weekday;
-      if (dateNode) {
-        dateNode.textContent = today
-          ? weekday + ' · ' + text
-          : weekday + ' · ' + text + ' · 撳一下返今日';
-      }
-      bar.classList.toggle('not-today', !today);
-    });
+  function goToday(page) {
+    var today = todayKey();
+    if (current(page) === today) return;
+    setDate(page, today);
+    global.RBUI.toast(global.Rebecca.backToToday());
   }
 
-  function bindEvents() {
-    document.addEventListener('click', function (e) {
-      var btn = e.target && e.target.closest ? e.target.closest('[data-nav]') : null;
-      if (!btn || !btn.closest('.datebar')) return;
-
-      var nav = btn.getAttribute('data-nav');
-      if (nav === 'prev') shift(-1);
-      else if (nav === 'next') shift(1);
-      else if (nav === 'today') {
-        if (isToday()) {
-          RBUI.toast('Rebecca：而家已經係今日喇。', 1800);
-          return;
-        }
-        setDate(new Date());
-        RBUI.toast('Rebecca：' + Rebecca.backToToday(), 2600);
+  function bindBox(box) {
+    var page = box.getAttribute('data-datebar');
+    if (!page) return;
+    box.addEventListener('click', function (e) {
+      var btn = e.target.closest ? e.target.closest('button') : null;
+      if (!btn || !box.contains(btn)) return;
+      if (btn.hasAttribute('data-step')) {
+        shift(page, parseInt(btn.getAttribute('data-step'), 10) || 0);
+      } else if (btn.classList.contains('datebar-today')) {
+        goToday(page);
       }
     });
   }
 
   function init() {
-    if (!bound) {
-      bound = true;
-      bindEvents();
+    var boxes = document.querySelectorAll('[data-datebar]');
+    for (var i = 0; i < boxes.length; i++) {
+      var page = boxes[i].getAttribute('data-datebar');
+      if (!dates[page]) dates[page] = todayKey();
+      bindBox(boxes[i]);
+      render(page);
     }
-    updateBars();
+  }
+
+  /* 跨日：如果 App 開咗過夜，返嚟時今日已經變咗，就把仍然停留喺「舊今日」嘅頁拉返新今日 */
+  function rollover() {
+    var today = todayKey();
+    Object.keys(dates).forEach(function (page) {
+      if (dates[page] < today) setDate(page, today);
+    });
   }
 
   global.RBDate = {
+    todayKey: todayKey,
+    addDays: addDays,
+    parseKey: parseKey,
+    relLabel: relLabel,
+    dateLabel: dateLabel,
+    pad: pad,
     init: init,
-    key: key,
-    today: function () { return RBStorage.todayKey(); },
-    parse: parse,
+    register: register,
+    current: current,
     isToday: isToday,
-    isTodayKey: function (k) { return String(k) === RBStorage.todayKey(); },
-    dayOfWeek: function (k) { return parse(k || key()).getDay(); },
-    weekdayName: function (k) { return WEEK_NAME[parse(k || key()).getDay()]; },
-    dateLabel: function (k) { return dateText(parse(k || key())); },
-    shift: shift,
     setDate: setDate,
-    setToday: setToday,
-    followToday: followToday,
-    onChange: onChange,
-    updateBars: updateBars
+    shift: shift,
+    goToday: goToday,
+    rollover: rollover,
+    PAGE_LABELS: PAGE_LABELS
   };
 })(window);

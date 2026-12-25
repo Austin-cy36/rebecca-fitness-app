@@ -1,379 +1,906 @@
 /* ============================================================
-   chat.js — 對話頁：同 Rebecca 傾偈（多輪、有記憶）
-   • 有 API Key → 用 DeepSeek（RBAI.chat），順便帶埋今日飲食／訓練數據
-   • 冇 Key 或者 AI 唔通 → 用本地語錄 + 食物庫砌餐單（Rebecca.suggestMeal）
-   • 對話存 localStorage（rebecca.chat），最多 200 條；
-     每次只送最近 SEND_LIMIT 條上 API，慳 token
+   chat.js — 同 Rebecca 傾計（全域：Chat）
+   - 有 API Key：用主 Provider 對話，會帶埋今日飲食／訓練進度做上下文
+   - 影相／揀相：壓縮（最長邊 ≤1024、JPEG 0.75）→ Vision Provider 識圖
+     → 嚴格 JSON → 霓虹草稿卡（四項可改）→ 一鍵「加入今日飲食」
+   - 失敗（唔收圖／401／CORS／解析唔到）：出錯誤氣泡，可以「改用文字估算」、
+     換其他有 Key 嘅 Provider 重試，或者開設定
+   - 冇 Key／斷網：用離線回覆（食物建議、膝傷提醒、進度摘要）
    ============================================================ */
 (function (global) {
   'use strict';
 
-  var SEND_LIMIT = 12;   /* 每次送幾多條歷史畀 AI（約 6 輪來回） */
-  var WEEK_NAME = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
+  var els = {};
+  var state = {
+    messages: [],
+    busy: false,
+    photo: null,   /* 揀好未送出嘅相：{ mime, base64, dataUrl, thumb } */
+    blobs: {}      /* msg.id → 大圖（只留記憶體，唔寫 localStorage，方便重試） */
+  };
+  var HISTORY_FOR_API = 20;   /* 每次帶最近 20 條歷史（10 輪）畀 AI，長對話連貫啲 */
+  var IMG_MAX_EDGE = 1024;    /* 送畀 AI 嘅圖：最長邊上限（px） */
+  var IMG_QUALITY = 0.75;     /* JPEG 質素 */
+  var THUMB_MAX_EDGE = 200;   /* localStorage 只存細縮圖 */
+  var THUMB_QUALITY = 0.55;
+  var PHOTO_MAX_BYTES = 12 * 1024 * 1024;  /* 原檔上限 12MB */
 
-  var state = { messages: [], busy: false, typing: false };
-  var el = {};
-  var bound = false;
+  function $(id) { return document.getElementById(id); }
 
-  /* ---------------- 小工具 ---------------- */
-  function trim(value) {
-    return String(value === null || value === undefined ? '' : value).replace(/^\s+|\s+$/g, '');
-  }
-
-  function clock(d) {
-    var h = d.getHours(), m = d.getMinutes();
+  function timeNow() {
+    var d = new Date();
+    var h = d.getHours();
+    var m = d.getMinutes();
     return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m;
   }
 
-  /* ---------------- 資料 ---------------- */
-  function load() {
-    return RBStorage.getChat().filter(function (m) {
-      return m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string';
-    });
-  }
-
-  function persist() {
-    RBStorage.saveChat(state.messages);
-  }
-
-  /* 今日飲食總結（對話 context 同離線回答共用） */
-  function todayTotals() {
-    var today = RBStorage.todayKey();
-    var goals = RBStorage.getGoals();
-    var items = RBStorage.getDiet(today) || [];
-    var kcal = 0, protein = 0;
-    items.forEach(function (it) {
-      kcal += Number(it.kcal) || 0;
-      protein += Number(it.protein) || 0;
-    });
-    kcal = Math.round(kcal);
-    protein = Math.round(protein);
-    return {
-      items: items,
-      goals: goals,
-      kcal: kcal,
-      protein: protein,
-      leftKcal: Math.round(goals.kcal - kcal),
-      leftProtein: Math.round(goals.protein - protein)
+  function pushMessage(role, text, extra) {
+    var msg = {
+      id: global.RBStorage.uid('msg'),
+      role: role === 'user' ? 'user' : 'ai',
+      text: String(text || ''),
+      time: timeNow(),
+      ts: Date.now()
     };
-  }
-
-  /* ---------------- 初始化 ---------------- */
-  function init() {
-    el.log = document.getElementById('chat-log');
-    el.form = document.getElementById('chat-form');
-    el.input = document.getElementById('chat-input');
-    el.send = document.getElementById('chat-send');
-    el.chips = document.getElementById('chat-chips');
-    el.offline = document.getElementById('chat-offline');
-    el.goSettings = document.getElementById('chat-go-settings');
-    el.gear = document.getElementById('chat-settings');
-    el.clear = document.getElementById('chat-clear');
-    el.modal = document.getElementById('settings-modal');
-
-    if (!el.log || !el.form) return;
-
-    if (!bound) {
-      bound = true;
-      bindEvents();
-    }
-
-    state.messages = load();
-    syncHeader();
-
-    if (!state.messages.length) {
-      /* 第一次開：Rebecca 講句開場白（會存落 localStorage） */
-      addMessage('assistant', Rebecca.chatHello());
-    } else {
-      renderMessages();
-      scrollToEnd();
-    }
-  }
-
-  /* 每次切返嚟呢一頁：更新提示條，重畫對話 */
-  function refresh() {
-    if (!el.log) return;
-    syncHeader();
-    if (!state.messages.length) return;
-    renderMessages();
-    scrollToEnd();
-  }
-
-  /* 標題列狀態：有 Key = 綠光齒輪、隱藏離線提示 */
-  function syncHeader() {
-    var on = typeof RBAI === 'object' && RBAI.hasKey();
-    if (el.offline) el.offline.hidden = on;
-    if (el.gear) {
-      el.gear.classList.toggle('ai-on', on);
-      el.gear.title = on ? '設定（AI 已啟用：' + RBAI.model() + '）' : '設定（離線模式）';
-    }
-  }
-
-  function openSettings() {
-    if (typeof Settings === 'object' && typeof Settings.open === 'function') Settings.open();
-  }
-
-  /* ---------------- 事件（只綁一次） ---------------- */
-  function bindEvents() {
-    el.form.addEventListener('submit', handleSubmit);
-
-    if (el.clear) el.clear.addEventListener('click', handleClear);
-    if (el.gear) el.gear.addEventListener('click', openSettings);
-    if (el.goSettings) el.goSettings.addEventListener('click', openSettings);
-
-    /* 快捷問題 chips（事件委託） */
-    if (el.chips) {
-      el.chips.addEventListener('click', function (e) {
-        var btn = e.target && e.target.closest ? e.target.closest('[data-say]') : null;
-        if (!btn) return;
-        say(btn.getAttribute('data-say'));
+    if (extra && typeof extra === 'object') {
+      Object.keys(extra).forEach(function (k) {
+        if (extra[k] !== undefined && extra[k] !== null) msg[k] = extra[k];
       });
     }
-
-    /* 設定彈窗閂咗之後，更新離線提示條（唔使改 settings.js） */
-    if (el.modal) {
-      el.modal.addEventListener('click', function () { setTimeout(syncHeader, 0); });
-    }
-    global.addEventListener('focus', syncHeader);
-  }
-
-  /* ---------------- 送出 ---------------- */
-  function setBusy(on) {
-    state.busy = on;
-    if (el.send) {
-      el.send.disabled = on;
-      el.send.textContent = on ? '…' : '送出';
-    }
-    if (el.input) el.input.disabled = on;
-  }
-
-  function handleSubmit(e) {
-    e.preventDefault();
-    if (state.busy) return;
-    var text = trim(el.input.value);
-    if (!text) return;
-    el.input.value = '';
-    el.input.blur();
-    say(text);
-  }
-
-  /* 主流程：加入你嘅訊息 → 問 AI（或離線答） */
-  function say(raw) {
-    var text = trim(String(raw === null || raw === undefined ? '' : raw).replace(/\s+/g, ' '));
-    if (!text || state.busy) return;
-    if (text.length > 500) text = text.slice(0, 500);
-    if (!el.log) return;
-
-    addMessage('user', text);
-
-    var useAI = typeof RBAI === 'object' && RBAI.hasKey();
-
-    if (!useAI) {
-      addMessage('assistant', offlineReply(text));
-      return;
-    }
-
-    setBusy(true);
-    showTyping(true);
-
-    /* 只送最近 SEND_LIMIT 條（包埋啱啱嗰條 user 訊息） */
-    var history = state.messages.slice(-SEND_LIMIT);
-    RBAI.chat(history, buildContext()).then(function (reply) {
-      setBusy(false);
-      showTyping(false);
-      if (reply) {
-        addMessage('assistant', reply);
-        return;
-      }
-      /* AI 失敗：講明原因，再用離線答案補上，唔會白等 */
-      var why = (typeof RBAI.lastError === 'function' && RBAI.lastError()) || '未知原因';
-      addMessage('assistant', '（AI 唔通：' + why + '）\n' + offlineReply(text));
-    }, function () {
-      setBusy(false);
-      showTyping(false);
-      addMessage('assistant', '（AI 呼叫出錯）\n' + offlineReply(text));
-    });
-  }
-
-  /* ---------------- 今日數據（貼落系統提示） ---------------- */
-  function buildContext() {
-    var now = new Date();
-    var t = todayTotals();
-    var lines = [];
-
-    lines.push('日期時間：' + RBStorage.todayKey(now) + '（' + WEEK_NAME[now.getDay()] + '）' + clock(now));
-
-    lines.push('熱量目標 ' + t.goals.kcal + ' kcal，今日已食 ' + t.kcal + ' kcal，'
-      + (t.leftKcal >= 0
-        ? '仲可以食 ' + t.leftKcal + ' kcal'
-        : '已經超咗 ' + Math.abs(t.leftKcal) + ' kcal'));
-
-    lines.push('蛋白質目標 ' + t.goals.protein + ' g，今日已食 ' + t.protein + ' g，'
-      + (t.leftProtein > 0
-        ? '仲差 ' + t.leftProtein + ' g'
-        : '已達標（多咗 ' + Math.abs(t.leftProtein) + ' g）'));
-
-    if (t.items.length) {
-      lines.push('今日已食紀錄：' + t.items.map(function (it) {
-        return (it.time ? it.time + ' ' : '') + it.name
-          + '（' + (Math.round(Number(it.kcal) || 0)) + ' kcal / '
-          + (Math.round(Number(it.protein) || 0)) + ' g）';
-      }).join('；'));
-    } else {
-      lines.push('今日已食紀錄：未有紀錄（可能未食，或者未入數）。');
-    }
-
-    var sum = workoutSummary();
-    if (sum) {
-      lines.push('今日訓練：' + sum.title + '，已完成 ' + sum.done + ' / ' + sum.total + ' 組'
-        + (sum.planKey === 'rest' ? '（休息日）' : ''));
-    } else {
-      lines.push('今日訓練：未有紀錄。');
-    }
-
-    lines.push('用戶個人限制：力量訓練為主，避免純有氧同高衝擊腿部動作；右膝內側關節有舊患，要保護。');
-    return lines.join('\n');
-  }
-
-  function workoutSummary() {
-    if (typeof Workout !== 'object' || typeof Workout.todaySummary !== 'function') return null;
-    try { return Workout.todaySummary(); } catch (e) { return null; }
-  }
-
-  /* ---------------- 離線／失敗時嘅本地回答 ---------------- */
-  function offlineReply(text) {
-    var t = todayTotals();
-    var hint = Rebecca.chatOffline();
-
-    /* 1) 問仲有幾多額度 */
-    if (/(仲有|剩|幾多|quota|額度|卡路里|kcal|熱量|蛋白質|calorie)/i.test(text)) {
-      return '你今日食咗 ' + t.kcal + ' kcal / 蛋白質 ' + t.protein + ' g。'
-        + '目標 ' + t.goals.kcal + ' kcal / ' + t.goals.protein + ' g，'
-        + (t.leftKcal >= 0 ? '仲可以食 ' + t.leftKcal + ' kcal' : '已經超咗 ' + Math.abs(t.leftKcal) + ' kcal')
-        + '，蛋白質' + (t.leftProtein > 0 ? '仲差 ' + t.leftProtein + ' g。' : '已達標。')
-        + '\n' + hint;
-    }
-
-    /* 2) 問食咩／餐單 */
-    if (/(食咩|食乜|餐單|食啲乜|晚餐|午餐|早餐|宵夜|夜宵|有咩食|可以食|食好)/.test(text)) {
-      if (t.leftKcal <= 100) {
-        return Rebecca.over()
-          + '\n今日熱量冇乜位喇（' + (t.leftKcal >= 0 ? '剩 ' + t.leftKcal + ' kcal' : '超咗 ' + Math.abs(t.leftKcal) + ' kcal')
-          + '）。最多食隻蛋白或者一份菜，唔好再諗零食。\n' + hint;
-      }
-      return Rebecca.suggestMeal({ kcal: t.leftKcal, protein: t.leftProtein }).text;
-    }
-
-    /* 3) 問訓練／唔想練 */
-    if (/(訓練|健身|做gym|練|運動|跑步|深蹲|懶|唔想|好攰|累)/i.test(text)) {
-      var sum = workoutSummary();
-      var base = sum
-        ? '今日你嘅菜單係「' + sum.title + '」，已完成 ' + sum.done + ' / ' + sum.total + ' 組。'
-        : '今日仲未有訓練紀錄。';
-      return base
-        + '\n唔想練？做 10 分鐘熱身先，之後再決定；起唔到身就同我講，唔好自己呃自己。'
-        + '\n記住右膝內側有舊患：跳躍、跑步、深蹲衝擊一律免問，做返低衝擊嘅力量動作。'
-        + '\n' + hint;
-    }
-
-    /* 4) 其他閒聊 */
-    return hint;
-  }
-
-  /* ---------------- 訊息操作 ---------------- */
-  function addMessage(role, text) {
-    var d = new Date();
-    var msg = {
-      id: RBStorage.uid('msg'),
-      role: role,
-      text: String(text === null || text === undefined ? '' : text),
-      time: clock(d),
-      date: RBStorage.todayKey(d)
-    };
     state.messages.push(msg);
-    persist();
-    renderMessages();
-    scrollToEnd();
+    persistChat();
     return msg;
   }
 
-  function handleClear() {
-    if (!state.messages.length) return;
-    if (!global.confirm('真係清空晒同 Rebecca 嘅對話？（Rebecca：刪就刪，唔好之後又問我記唔記得。）')) return;
-    state.messages = [];
-    persist();
-    addMessage('assistant', Rebecca.chatHello());
-    RBUI.toast('Rebecca：清空咗。由頭嚟過。');
-  }
+  /* 存對話紀錄；爆 quota 就丟舊訊息嘅縮圖再試一次 */
+  function persistChat() {
+    if (global.RBStorage.saveChat(state.messages)) return true;
 
-  /* ---------------- 畫面 ---------------- */
-  function showTyping(on) {
-    state.typing = on;
-    renderMessages();
-    scrollToEnd();
-  }
-
-  function renderMessages() {
-    if (!el.log) return;
-    el.log.innerHTML = '';
-    state.messages.forEach(function (msg) {
-      el.log.appendChild(buildMessage(msg));
+    var keepFrom = Math.max(0, state.messages.length - 6);
+    var stripped = [];
+    state.messages.forEach(function (m, i) {
+      if (i < keepFrom && m.thumb) {
+        var copy = {};
+        Object.keys(m).forEach(function (k) { copy[k] = m[k]; });
+        delete copy.thumb;
+        stripped.push(copy);
+      } else {
+        stripped.push(m);
+      }
     });
-    if (state.typing) el.log.appendChild(buildTyping());
+    if (global.RBStorage.saveChat(stripped)) {
+      state.messages = stripped;
+      return true;
+    }
+    return false;
   }
 
+  /* ---------------- 相片：揀檔 → 壓縮 → 縮圖 ---------------- */
+  function splitDataUrl(dataUrl) {
+    var m = String(dataUrl || '').match(/^data:([^;]+);base64,(.*)$/);
+    if (!m) return null;
+    return { mime: m[1], base64: m[2], dataUrl: String(dataUrl) };
+  }
+
+  /* 讀檔 → 縮到最長邊 ≤ maxEdge → JPEG dataURL */
+  function fileToScaledJpeg(file, maxEdge, quality) {
+    return new Promise(function (resolve, reject) {
+      if (!file) { reject(new Error('冇檔案')); return; }
+      var reader = new global.FileReader();
+      reader.onerror = function () { reject(new Error('讀唔到張相')); };
+      reader.onload = function () {
+        var img = new global.Image();
+        img.onerror = function () { reject(new Error('張相開唔到（格式唔支援？）')); };
+        img.onload = function () {
+          try {
+            var w = img.naturalWidth || img.width;
+            var h = img.naturalHeight || img.height;
+            if (!w || !h) { reject(new Error('張相尺寸古怪')); return; }
+            var scale = Math.min(1, maxEdge / Math.max(w, h));
+            var cw = Math.max(1, Math.round(w * scale));
+            var ch = Math.max(1, Math.round(h * scale));
+            var canvas = document.createElement('canvas');
+            canvas.width = cw;
+            canvas.height = ch;
+            var ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';   /* 透明 PNG 轉 JPEG 唔會變黑底 */
+            ctx.fillRect(0, 0, cw, ch);
+            ctx.drawImage(img, 0, 0, cw, ch);
+            resolve(canvas.toDataURL('image/jpeg', quality));
+          } catch (e) {
+            reject(new Error('壓縮失敗'));
+          }
+        };
+        img.src = String(reader.result || '');
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function onPickFile(input) {
+    var file = input && input.files && input.files[0];
+    if (input) input.value = '';   /* 清空，等用戶可以再揀同一張相 */
+    if (!file) return;
+    if (!/^image\//i.test(file.type || '')) {
+      global.RBUI.toast('淨係收圖片檔（JPG／PNG／WebP）。');
+      return;
+    }
+    if (file.size > PHOTO_MAX_BYTES) {
+      global.RBUI.toast('張相太大喇（超過 12MB），換一張細啲嘅。');
+      return;
+    }
+    global.RBUI.toast('幫你壓縮緊張相…', 1200);
+
+    Promise.all([
+      fileToScaledJpeg(file, IMG_MAX_EDGE, IMG_QUALITY),
+      fileToScaledJpeg(file, THUMB_MAX_EDGE, THUMB_QUALITY)
+    ]).then(function (out) {
+      var big = splitDataUrl(out[0]);
+      if (!big) throw new Error('壓縮失敗');
+      state.photo = {
+        mime: big.mime,
+        base64: big.base64,
+        dataUrl: big.dataUrl,
+        thumb: out[1]
+      };
+      renderPreview();
+    }, function (err) {
+      global.RBUI.toast('處理唔到張相：' + ((err && err.message) ? err.message : '未知問題'));
+    });
+  }
+
+  /* 輸入列上面嘅縮圖預覽 */
+  function renderPreview() {
+    if (!els.preview) return;
+    els.preview.innerHTML = '';
+    if (!state.photo) {
+      els.preview.hidden = true;
+      return;
+    }
+    els.preview.hidden = false;
+
+    var img = document.createElement('img');
+    img.src = state.photo.thumb;
+    img.alt = '準備送出嘅相片';
+    els.preview.appendChild(img);
+
+    var txt = document.createElement('span');
+    txt.className = 'chat-preview-text';
+    txt.textContent = '相片會交畀 ' + global.RBAI.providerLabel(global.RBAI.visionProvider()) + ' 睇圖';
+    els.preview.appendChild(txt);
+
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'mini-btn';
+    btn.id = 'chat-preview-clear';
+    btn.textContent = '移除';
+    els.preview.appendChild(btn);
+  }
+
+  /* ---------------- 霓虹草稿卡（識圖／估算結果，四項可改） ---------------- */
+  function numOf(v) {
+    var n = parseInt(v, 10);
+    return (isFinite(n) && n > 0) ? n : 0;
+  }
+
+  function buildDraftCard(msg) {
+    var d = msg.draft;
+    var card = document.createElement('div');
+    card.className = 'draft-card' + (d.added ? ' added' : '');
+    card.setAttribute('data-draft', msg.id);
+
+    var head = document.createElement('div');
+    head.className = 'draft-head';
+    var title = document.createElement('div');
+    title.className = 'draft-title';
+    title.textContent = d.added ? '已入帳' : 'Rebecca 嘅估算';
+    head.appendChild(title);
+    if (d.portion) {
+      var portion = document.createElement('div');
+      portion.className = 'draft-portion';
+      portion.textContent = d.portion;
+      head.appendChild(portion);
+    }
+    card.appendChild(head);
+
+    var nameWrap = document.createElement('label');
+    nameWrap.className = 'draft-name-field';
+    var nameLab = document.createElement('span');
+    nameLab.textContent = '食物';
+    nameWrap.appendChild(nameLab);
+    var nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.className = 'field-input';
+    nameInput.setAttribute('data-draft-field', 'name');
+    nameInput.setAttribute('autocomplete', 'off');
+    nameInput.value = d.name || '';
+    nameInput.disabled = !!d.added;
+    nameWrap.appendChild(nameInput);
+    card.appendChild(nameWrap);
+
+    var grid = document.createElement('div');
+    grid.className = 'draft-grid';
+    [['kcal', '熱量 kcal'], ['protein', '蛋白質 g'], ['fat', '脂肪 g'], ['carbs', '碳水 g']].forEach(function (pair) {
+      var cell = document.createElement('label');
+      cell.className = 'draft-cell';
+      var lab = document.createElement('span');
+      lab.textContent = pair[1];
+      cell.appendChild(lab);
+      var inp = document.createElement('input');
+      inp.type = 'number';
+      inp.min = '0';
+      inp.step = '1';
+      inp.inputMode = 'numeric';
+      inp.className = 'field-input';
+      inp.setAttribute('data-draft-field', pair[0]);
+      inp.value = String(numOf(d[pair[0]]));
+      inp.disabled = !!d.added;
+      cell.appendChild(inp);
+      grid.appendChild(cell);
+    });
+    card.appendChild(grid);
+
+    if (d.comment) {
+      var c = document.createElement('p');
+      c.className = 'draft-comment';
+      c.textContent = d.comment;
+      card.appendChild(c);
+    }
+
+    if (d.added) {
+      var done = document.createElement('div');
+      done.className = 'draft-done';
+      done.textContent = '已加入今日飲食（+' + numOf(d.kcal) + ' kcal）';
+      card.appendChild(done);
+      return card;
+    }
+
+    var actions = document.createElement('div');
+    actions.className = 'draft-actions';
+    var addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'mini-btn primary';
+    addBtn.setAttribute('data-draft-add', msg.id);
+    addBtn.textContent = '加入今日飲食';
+    actions.appendChild(addBtn);
+    var dropBtn = document.createElement('button');
+    dropBtn.type = 'button';
+    dropBtn.className = 'mini-btn';
+    dropBtn.setAttribute('data-draft-drop', msg.id);
+    dropBtn.textContent = '唔要';
+    actions.appendChild(dropBtn);
+    card.appendChild(actions);
+    return card;
+  }
+
+  /* 失敗氣泡下面嘅三個一鍵掣：改用文字估算 / 換 Provider 重試 / 開設定 */
+  function buildFailActions(msg) {
+    var f = msg.photoFail;
+    if (!f) return null;
+    var wrap = document.createElement('div');
+    wrap.className = 'fail-actions';
+
+    var textBtn = document.createElement('button');
+    textBtn.type = 'button';
+    textBtn.className = 'mini-btn primary';
+    textBtn.setAttribute('data-photo-retry-text', msg.id);
+    textBtn.textContent = '改用文字估算';
+    wrap.appendChild(textBtn);
+
+    var alts = global.RBAI.alternatives(f.provider);
+    alts.slice(0, 3).forEach(function (alt) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'mini-btn';
+      b.setAttribute('data-photo-retry-provider', alt.id);
+      b.setAttribute('data-photo-msg', msg.id);
+      b.textContent = '用 ' + alt.label + ' 重試';
+      wrap.appendChild(b);
+    });
+
+    var setBtn = document.createElement('button');
+    setBtn.type = 'button';
+    setBtn.className = 'mini-btn';
+    setBtn.setAttribute('data-open-settings', '1');
+    setBtn.textContent = '⚙ 設定 Key／Vision Model';
+    wrap.appendChild(setBtn);
+
+    return wrap;
+  }
+
+  /* ---------------- 畫訊息 ---------------- */
   function buildMessage(msg) {
-    var mine = msg.role === 'user';
-
     var row = document.createElement('div');
-    row.className = 'msg' + (mine ? ' me' : '');
-    if (msg.id) row.dataset.id = msg.id;
+    row.className = 'msg' + (msg.role === 'user' ? ' me' : '');
 
-    if (!mine) {
-      var av = document.createElement('div');
-      av.className = 'msg-avatar';
-      av.setAttribute('aria-hidden', 'true');
-      av.textContent = 'R';
-      row.appendChild(av);
+    if (msg.role === 'ai') {
+      var avatar = document.createElement('img');
+      avatar.className = 'msg-avatar';
+      avatar.src = 'icons/icon-192.png';
+      avatar.alt = 'Rebecca';
+      row.appendChild(avatar);
     }
 
     var col = document.createElement('div');
     col.className = 'msg-col';
+    row.appendChild(col);
 
-    var bubble = document.createElement('div');
-    bubble.className = 'msg-bubble';
-    bubble.textContent = msg.text || '';   /* textContent：AI 回覆唔會被當成 HTML */
-    col.appendChild(bubble);
-
-    if (msg.time) {
-      var time = document.createElement('span');
-      time.className = 'msg-time';
-      time.textContent = msg.time;
-      col.appendChild(time);
+    if (msg.thumb) {
+      var pic = document.createElement('img');
+      pic.className = 'msg-photo';
+      pic.src = msg.thumb;
+      pic.alt = '食物相片';
+      col.appendChild(pic);
     }
 
-    row.appendChild(col);
+    if (msg.text || !msg.thumb) {
+      var bubble = document.createElement('div');
+      bubble.className = 'msg-bubble' + (msg.photoFail ? ' fail' : '');
+      bubble.textContent = msg.text;
+      col.appendChild(bubble);
+    }
+
+    if (msg.draft) col.appendChild(buildDraftCard(msg));
+
+    if (msg.photoFail) {
+      var failActions = buildFailActions(msg);
+      if (failActions) col.appendChild(failActions);
+    }
+
+    var time = document.createElement('div');
+    time.className = 'msg-time';
+    time.textContent = msg.time || '';
+    col.appendChild(time);
+
     return row;
   }
 
-  function buildTyping() {
+  function scrollToBottom() {
+    if (!els.log) return;
+    els.log.scrollTop = els.log.scrollHeight;
+  }
+
+  function renderAll() {
+    if (!els.log) return;
+    els.log.innerHTML = '';
+    state.messages.forEach(function (m) {
+      els.log.appendChild(buildMessage(m));
+    });
+    scrollToBottom();
+  }
+
+  function appendMessage(msg) {
+    if (!els.log) return;
+    els.log.appendChild(buildMessage(msg));
+    scrollToBottom();
+  }
+
+  /* ---------------- 打字中提示 ---------------- */
+  function showTyping(show) {
+    if (!els.log) return;
+    var old = els.log.querySelector('.typing-row');
+    if (old) old.parentNode.removeChild(old);
+    if (!show) return;
+
     var row = document.createElement('div');
-    row.className = 'msg';
-    row.innerHTML =
-      '<div class="msg-avatar" aria-hidden="true">R</div>' +
-      '<div class="msg-col"><div class="msg-bubble">' +
-        '<span class="typing"><i></i><i></i><i></i></span>' +
-      '</div></div>';
-    return row;
+    row.className = 'msg typing-row';
+
+    var avatar = document.createElement('img');
+    avatar.className = 'msg-avatar';
+    avatar.src = 'icons/icon-192.png';
+    avatar.alt = 'Rebecca';
+    row.appendChild(avatar);
+
+    var bubble = document.createElement('div');
+    bubble.className = 'msg-bubble typing';
+    bubble.textContent = '⋯ 諗緊';
+    row.appendChild(bubble);
+
+    els.log.appendChild(row);
+    scrollToBottom();
   }
 
-  function scrollToEnd() {
-    if (!el.log) return;
-    var go = function () { el.log.scrollTop = el.log.scrollHeight; };
-    if (typeof global.requestAnimationFrame === 'function') global.requestAnimationFrame(go);
-    else setTimeout(go, 0);
+  /* ---------------- 上下文（今日進度） ---------------- */
+  function buildContext() {
+    var goals = global.RBStorage.getGoals();
+    var t = global.Nutrition ? global.Nutrition.todayTotals() : { kcal: 0, protein: 0, fat: 0, carbs: 0 };
+    var w = global.Workout ? global.Workout.todaySummary() : { title: '未知', rest: false, done: 0, total: 0, names: [] };
+
+    var trainLine = w.rest
+      ? '【今日訓練】休息日'
+      : '【今日訓練】' + w.title + '（已完成 ' + w.done + ' / ' + w.total + ' 組；動作：' + w.names.join('、') + '）';
+
+    return [
+      '【今日飲食】' + t.kcal + ' / ' + goals.kcal + ' kcal；蛋白質 ' + t.protein + ' / ' + goals.protein
+        + 'g；脂肪 ' + t.fat + ' / ' + goals.fat + 'g；碳水 ' + t.carbs + ' / ' + goals.carbs + 'g',
+      trainLine,
+      '【用戶限制】右膝內側有舊患，避免跳躍、跑步、波比跳、深蹲衝擊等高衝擊下肢動作；只建議低衝擊動作，並提「痛就即刻停」。',
+      '【安全】唔准醫療診斷、開藥或者建議補充劑劑量；傷病、用藥、懷孕、長期病一律建議諮詢醫生或註冊營養師。'
+    ].join('\n');
   }
 
-  global.Chat = { init: init, refresh: refresh };
+  function historyForApi() {
+    var list = state.messages.slice(-HISTORY_FOR_API);
+    return list.map(function (m) {
+      return { role: m.role === 'user' ? 'user' : 'assistant', text: m.text };
+    });
+  }
+  /* ---------------- 離線回覆 ---------------- */
+  function offlineReply(text) {
+    var s = String(text || '').toLowerCase();
+    var goals = global.RBStorage.getGoals();
+    var t = global.Nutrition ? global.Nutrition.todayTotals() : { kcal: 0, protein: 0, fat: 0, carbs: 0 };
 
+    if (/食咩|食乜|食甚麼|今晚|晚餐|午餐|早餐|宵夜|餐單|吃什麼|吃什么|menu/.test(s)) {
+      var remain = {
+        kcal: goals.kcal - t.kcal,
+        protein: goals.protein - t.protein,
+        fat: goals.fat - t.fat,
+        carbs: goals.carbs - t.carbs
+      };
+      return '（離線模式）' + global.Rebecca.suggestMeal(remain).text;
+    }
+
+    if (/膝|痛|傷|傷患|knee/.test(s)) {
+      return '（離線模式）右膝內側嘅事，我唔會叫你硬撐。有刺痛、腫或者持續唔舒服，記得去睇醫生或者物理治療師——我唔可以幫你診斷。\n'
+        + '訓練上我哋可以揀唔衝擊膝頭嘅動作：臀橋、臀推、羅馬尼亞硬舉、坐姿腿彎舉、蚌式、側臥抬腿、平板支撐。痛就即刻停。';
+    }
+
+    if (/蛋白|protein/.test(s)) {
+      var need = goals.protein - t.protein;
+      if (need > 0) {
+        return '（離線模式）你今日蛋白質食咗 ' + t.protein + 'g，目標 ' + goals.protein + 'g，仲差 ' + need + 'g。\n'
+          + '可以揀：雞胸肉 150g（約 46g）、希臘乳酪 150g（約 15g）、兩隻蛋（約 13g）、一匙乳清蛋白（約 24g）。';
+      }
+      return '（離線模式）你今日蛋白質 ' + t.protein + 'g，已經夠 ' + goals.protein + 'g 喇。做得好好。';
+    }
+
+    if (/熱量|卡路里|減脂|減肥|瘦|calorie|kcal/.test(s)) {
+      var left = goals.kcal - t.kcal;
+      return '（離線模式）今日熱量 ' + t.kcal + ' / ' + goals.kcal + ' kcal。'
+        + (left > 0 ? ('仲可以食大約 ' + left + ' kcal，記得蛋白質優先。') : '已經用晒額度，今晚清淡啲，飲多啲水。')
+        + '\n想我幫你度一餐，講「今晚食咩好」就得。';
+    }
+
+    if (/練|訓練|健身|workout|gym|做咩運動/.test(s)) {
+      var w = global.Workout ? global.Workout.todaySummary() : null;
+      if (!w) return '（離線模式）我未讀到訓練資料，你可以去「訓練」頁睇下今日菜單。';
+      if (w.rest) return '（離線模式）今日係休息日。行下、拉下筋就夠；休息都係訓練嘅一部分。';
+      return '（離線模式）今日菜單係「' + w.title + '」，已完成 ' + w.done + ' / ' + w.total + ' 組。\n'
+        + '動作：' + w.names.join('、') + '。做完記得補充蛋白質。';
+    }
+
+    return '（離線模式）' + global.Rebecca.chatOffline();
+  }
+
+  /* ---------------- 送出 ---------------- */
+  function setSending(flag) {
+    state.busy = !!flag;
+    if (els.send) {
+      els.send.disabled = state.busy;
+      els.send.textContent = state.busy ? '…' : '傳送';
+    }
+  }
+
+  function finish(replyText) {
+    showTyping(false);
+    appendMessage(pushMessage('ai', replyText));
+    setSending(false);
+  }
+
+  function findMessage(id) {
+    var i;
+    for (i = 0; i < state.messages.length; i++) {
+      if (state.messages[i].id === id) return state.messages[i];
+    }
+    return null;
+  }
+
+  /* 送一張相去指定 Provider 做食物識別（Vision Model 留空＝沿用 Chat Model） */
+  function askVision(pic, text, pid) {
+    if (!global.RBAI.hasKey(pid)) {
+      var label = global.RBAI.providerLabel(pid);
+      var noKey = new Error(label + '：未填 API Key，去 ⚙ 設定貼上先。');
+      noKey.provider = pid;
+      noKey.label = label;
+      noKey.status = 0;
+      return Promise.reject(noKey);
+    }
+    return global.RBAI.analyzeFoodImage({
+      mime: pic.mime,
+      base64: pic.base64,
+      dataUrl: pic.dataUrl,
+      text: text
+    }, { provider: pid });
+  }
+
+  function send() {
+    if (state.busy) return;
+    var text = els.input ? String(els.input.value || '').trim() : '';
+    if (!text && !state.photo) {
+      if (els.input) els.input.focus();
+      return;
+    }
+
+    var extra = {};
+    if (state.photo) extra.thumb = state.photo.thumb;
+    var userMsg = pushMessage('user', text, extra);
+    appendMessage(userMsg);
+    if (els.input) els.input.value = '';
+
+    /* 有相：送去識圖（大圖只留記憶體，方便重試） */
+    if (state.photo) {
+      var pic = {
+        mime: state.photo.mime,
+        base64: state.photo.base64,
+        dataUrl: state.photo.dataUrl
+      };
+      state.photo = null;
+      renderPreview();
+      state.blobs[userMsg.id] = pic;
+      runVision(pic, text, global.RBAI.visionProvider(), userMsg.id);
+      return;
+    }
+
+    setSending(true);
+    showTyping(true);
+
+    if (!global.RBAI.hasKey()) {
+      global.setTimeout(function () {
+        finish(offlineReply(text));
+      }, 350);
+      return;
+    }
+
+    global.RBAI.chat(historyForApi(), buildContext()).then(function (reply) {
+      finish(reply);
+    }, function (err) {
+      var msg = (err && err.message) ? err.message : '未知錯誤';
+      global.RBUI.toast('AI 唔通（' + msg + '），我用離線方式答你。');
+      finish(offlineReply(text));
+    });
+  }
+  /* ---------------- 識圖：成功出草稿卡，失敗出錯誤氣泡 ---------------- */
+  function runVision(pic, text, pid, srcMsgId) {
+    setSending(true);
+    showTyping(true);
+    askVision(pic, text, pid).then(function (parsed) {
+      showTyping(false);
+      pushDraftMessage(parsed, 'ai');
+      setSending(false);
+      scrollToBottom();
+    }, function (err) {
+      showTyping(false);
+      pushVisionFail(err, pid, text, srcMsgId);
+      setSending(false);
+      scrollToBottom();
+    });
+  }
+
+  /* 出「AI 估算／離線估算 + 霓虹草稿卡」 */
+  function pushDraftMessage(parsed, src) {
+    var offline = (src === 'offline');
+    var reply = '（' + (offline ? '離線食物庫估算' : 'AI 估算') + '）我估係「' + parsed.name + '」'
+      + (parsed.portion ? '（' + parsed.portion + '）' : '')
+      + '，大約 ' + numOf(parsed.kcal) + ' kcal／蛋白質 ' + numOf(parsed.protein)
+      + 'g／脂肪 ' + numOf(parsed.fat) + 'g／碳水 ' + numOf(parsed.carbs) + 'g。'
+      + '數字唔啱就喺下面張卡自己改，滿意就撳「加入今日飲食」。';
+
+    var aiMsg = pushMessage('ai', reply);
+    aiMsg.draft = {
+      name: parsed.name || '未命名食物',
+      portion: parsed.portion || '',
+      kcal: numOf(parsed.kcal),
+      protein: numOf(parsed.protein),
+      fat: numOf(parsed.fat),
+      carbs: numOf(parsed.carbs),
+      tag: parsed.tag || '',
+      comment: parsed.comment || '',
+      src: offline ? 'offline' : 'ai',
+      added: false
+    };
+    persistChat();
+    appendMessage(aiMsg);
+    return aiMsg;
+  }
+
+  /* 出錯誤氣泡（顯示 Provider 名稱 + HTTP 狀態），下面有三個一鍵掣 */
+  function pushVisionFail(err, pid, text, srcMsgId) {
+    var label = global.RBAI.providerLabel(pid);
+    var status = (err && err.status) ? ('HTTP ' + err.status) : '未有回應';
+    var lines = [];
+    lines.push('（Provider：' + label + ' · ' + status + '）');
+    lines.push('相片睇唔到：' + ((err && err.message) ? err.message : '未知錯誤'));
+    if (err && err.hint) lines.push(err.hint);
+    lines.push('撳下面嘅掣：可以改用文字估算，或者換其他 Provider 再試一次。');
+
+    var aiMsg = pushMessage('ai', lines.join('\n'));
+    aiMsg.photoFail = {
+      provider: pid,
+      text: String(text || ''),
+      srcMsgId: srcMsgId || ''
+    };
+    persistChat();
+    appendMessage(aiMsg);
+    return aiMsg;
+  }
+
+  /* ---------------- 失敗重試／草稿卡操作 ---------------- */
+
+  /* 「改用文字估算」：有附註就即刻估；冇就請用戶打低係咩 */
+  function retryAsText(msgId) {
+    if (state.busy) return;
+    var msg = findMessage(msgId);
+    var f = msg && msg.photoFail;
+    var text = (f && f.text) ? String(f.text).trim() : '';
+    if (!text) {
+      if (els.input) els.input.focus();
+      global.RBUI.toast('打低呢碟係咩（例如「雞胸肉飯 一碗」），我即刻用文字幫你估。');
+      return;
+    }
+
+    setSending(true);
+    showTyping(true);
+
+    var p;
+    if (global.RBAI.hasKey()) p = global.RBAI.analyzeFood(text);
+    else p = Promise.reject(new Error('未填 API Key'));
+
+    p.then(function (parsed) {
+      showTyping(false);
+      pushDraftMessage(parsed, 'ai');
+      setSending(false);
+      scrollToBottom();
+    }, function (err) {
+      showTyping(false);
+      var res = global.Rebecca.analyze(text);
+      if (res) {
+        pushDraftMessage(res, 'offline');
+        global.RBUI.toast('AI 唔通（' + ((err && err.message) ? err.message : '未知錯誤')
+          + '），改用離線食物庫估算。', 3200);
+      } else {
+        finish(offlineReply(text));
+      }
+      setSending(false);
+      scrollToBottom();
+    });
+  }
+
+  /* 「用 X 重試」：換 Provider 再送同一張相（大圖仲喺記憶體先得） */
+  function retryWithProvider(pid, msgId) {
+    if (state.busy) return;
+    var msg = findMessage(msgId);
+    if (!msg || !msg.photoFail) return;
+    var srcId = msg.photoFail.srcMsgId;
+    var pic = state.blobs[srcId];
+    if (!pic) {
+      global.RBUI.toast('原本張大相已經唔喺記憶體（例如重開過 App），請重新揀一次相。', 3200);
+      return;
+    }
+    runVision(pic, msg.photoFail.text, pid, srcId);
+  }
+
+  /* 草稿卡「加入今日飲食」→ Nutrition.addFood 寫入 rebecca.diet.YYYY-MM-DD */
+  function addDraftToDiet(msgId) {
+    var msg = findMessage(msgId);
+    if (!msg || !msg.draft || msg.draft.added) return;
+    var d = msg.draft;
+    var name = String(d.name || '').trim() || '未命名食物';
+
+    var added = null;
+    if (global.Nutrition && global.Nutrition.addFood) {
+      added = global.Nutrition.addFood({
+        name: name,
+        kcal: numOf(d.kcal),
+        protein: numOf(d.protein),
+        fat: numOf(d.fat),
+        carbs: numOf(d.carbs),
+        tag: d.tag || '',
+        comment: d.comment || ''
+      }, (d.src === 'offline') ? 'offline' : 'ai');
+    }
+    if (!added) {
+      global.RBUI.toast('寫唔到入今日飲食紀錄（儲存空間可能爆咗）。', 3200);
+      return;
+    }
+
+    d.added = true;
+    persistChat();
+    renderAll();
+    global.RBUI.toast((d.comment ? d.comment + '　' : '') + '已加入今日飲食。', 3200);
+  }
+
+  function dropDraft(msgId) {
+    var msg = findMessage(msgId);
+    if (!msg || !msg.draft || msg.draft.added) return;
+    delete msg.draft;
+    persistChat();
+    renderAll();
+    global.RBUI.toast('唔要就唔要，冇入帳。');
+  }
+
+  /* ---------------- 對話紀錄上的事件（草稿卡／重試掣） ---------------- */
+  function draftCardOf(node) {
+    if (!node || !node.closest) return null;
+    var card = node.closest('[data-draft]');
+    if (!card) return null;
+    return findMessage(card.getAttribute('data-draft'));
+  }
+
+  function onLogInput(e) {
+    var t = e.target;
+    if (!t || !t.getAttribute) return;
+    var field = t.getAttribute('data-draft-field');
+    if (!field) return;
+    var msg = draftCardOf(t);
+    if (!msg || !msg.draft || msg.draft.added) return;
+    if (field === 'name') msg.draft.name = String(t.value || '').trim().slice(0, 60);
+    else msg.draft[field] = numOf(t.value);
+  }
+
+  /* 離開輸入格（change）時存一次，重開都見到改過嘅數字 */
+  function onLogChange(e) {
+    var t = e.target;
+    if (!t || !t.getAttribute || !t.getAttribute('data-draft-field')) return;
+    persistChat();
+  }
+
+  function onLogClick(e) {
+    var t = e.target;
+    if (!t || !t.closest) return;
+
+    var addBtn = t.closest('[data-draft-add]');
+    if (addBtn) { addDraftToDiet(addBtn.getAttribute('data-draft-add')); return; }
+
+    var dropBtn = t.closest('[data-draft-drop]');
+    if (dropBtn) { dropDraft(dropBtn.getAttribute('data-draft-drop')); return; }
+
+    var textBtn = t.closest('[data-photo-retry-text]');
+    if (textBtn) { retryAsText(textBtn.getAttribute('data-photo-retry-text')); return; }
+
+    var provBtn = t.closest('[data-photo-retry-provider]');
+    if (provBtn) {
+      retryWithProvider(provBtn.getAttribute('data-photo-retry-provider'), provBtn.getAttribute('data-photo-msg'));
+      return;
+    }
+
+    if (t.closest('[data-open-settings]')) {
+      if (global.Settings) global.Settings.open();
+      return;
+    }
+  }
+
+  function onPreviewClick(e) {
+    var t = e.target;
+    if (!t || !t.closest || !t.closest('#chat-preview-clear')) return;
+    state.photo = null;
+    renderPreview();
+    global.RBUI.toast('已移除相片。');
+  }
+
+  /* ---------------- 快速提問 ---------------- */
+  var QUICK_ASKS = [
+    '今晚食咩好？',
+    '今日仲差幾多蛋白質？',
+    '右膝痛可以練咩？',
+    '睇下我今日進度'
+  ];
+
+  function renderChips() {
+    if (!els.chips) return;
+    els.chips.innerHTML = '';
+    QUICK_ASKS.forEach(function (q) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'chip';
+      btn.textContent = q;
+      els.chips.appendChild(btn);
+    });
+  }
+
+  function onChipClick(e) {
+    var btn = e.target.closest ? e.target.closest('.chip') : null;
+    if (!btn) return;
+    if (els.input) els.input.value = btn.textContent;
+    send();
+  }
+
+  /* ---------------- 離線提示／AI 狀態 ---------------- */
+  function syncAiState() {
+    var on = global.RBAI.hasKey();
+    if (els.note) els.note.hidden = on;
+    if (els.settingsBtn) {
+      if (on) els.settingsBtn.classList.add('ai-on');
+      else els.settingsBtn.classList.remove('ai-on');
+    }
+  }
+
+  /* ---------------- 清空對話（Rebecca 保留功能） ----------------
+     只清對話紀錄；飲食同訓練紀錄完全唔受影響。清完會重新打一句招呼。 */
+  function clearChat() {
+    if (state.busy) return;
+    if (global.confirm && !global.confirm('清空成個對話？清咗就救唔返（飲食同訓練紀錄唔受影響）。')) return;
+
+    state.messages = [];
+    state.blobs = {};
+    state.photo = null;
+    global.RBStorage.saveChat([]);
+
+    renderPreview();
+    renderAll();
+    appendMessage(pushMessage('ai', global.Rebecca.greeting()));
+    global.RBUI.toast('清空咗。由頭再嚟，唔好再犯同一個錯。', 3200);
+  }
+
+  /* ---------------- 初始化 ---------------- */
+  function init() {
+    els.log = $('chat-log');
+    els.input = $('chat-input');
+    els.send = $('chat-send');
+    els.chips = $('chat-chips');
+    els.note = $('offline-note');
+    els.settingsBtn = $('settings-btn');
+    els.preview = $('chat-preview');
+    els.cameraBtn = $('chat-camera-btn');
+    els.albumBtn = $('chat-album-btn');
+    els.cameraInput = $('chat-camera-input');
+    els.albumInput = $('chat-album-input');
+
+    state.messages = global.RBStorage.getChat();
+    renderChips();
+    renderAll();
+    renderPreview();
+
+    /* 第一次開 App：Rebecca 打招呼（會儲存，之後再開都見到） */
+    if (!state.messages.length) {
+      appendMessage(pushMessage('ai', global.Rebecca.chatHello()));
+    }
+
+    /* 影相／揀相 */
+    if (els.cameraBtn && els.cameraInput) {
+      els.cameraBtn.addEventListener('click', function () { els.cameraInput.click(); });
+      els.cameraInput.addEventListener('change', function () { onPickFile(els.cameraInput); });
+    }
+    if (els.albumBtn && els.albumInput) {
+      els.albumBtn.addEventListener('click', function () { els.albumInput.click(); });
+      els.albumInput.addEventListener('change', function () { onPickFile(els.albumInput); });
+    }
+    if (els.preview) els.preview.addEventListener('click', onPreviewClick);
+
+    /* 草稿卡／重試掣（事件委派） */
+    if (els.log) {
+      els.log.addEventListener('click', onLogClick);
+      els.log.addEventListener('input', onLogInput);
+      els.log.addEventListener('change', onLogChange);
+    }
+
+    if (els.send) els.send.addEventListener('click', send);
+    if (els.input) {
+      els.input.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          send();
+        }
+      });
+    }
+    if (els.chips) els.chips.addEventListener('click', onChipClick);
+    if (els.settingsBtn) {
+      els.settingsBtn.addEventListener('click', function () {
+        if (global.Settings) global.Settings.open();
+      });
+    }
+    var clearBtn = $('chat-clear');
+    if (clearBtn) clearBtn.addEventListener('click', clearChat);
+
+    syncAiState();
+  }
+
+  global.Chat = {
+    init: init,
+    send: send,
+    clearChat: clearChat,
+    syncAiState: syncAiState,
+    offlineReply: offlineReply,
+    buildContext: buildContext,
+    messages: function () { return state.messages.slice(); }
+  };
 })(window);
